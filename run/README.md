@@ -1,0 +1,77 @@
+# Running locally
+
+See the [main README](../README.md) for the current feature boundaries, OCI setup, and tenancy permissions, and [ROADMAP.md](../ROADMAP.md) for milestones and TODOs.
+
+Install Python 3.12+ and uv. Run `uv sync` from the repository. The app binds only to `127.0.0.1`; use one local process, not multiple web-server workers.
+
+**macOS / Linux**
+
+```sh
+cp run/.env.example run/.env
+./run/local.sh
+```
+
+The shell launcher reads `run/.env`, or the file named by `RUN_ENV_FILE`. The file is trusted shell configuration. Only use a file you control. Repeated launches do not change OCI resources; an occupied port produces a startup error.
+
+**Windows PowerShell**
+
+```powershell
+uv sync
+./run/local.ps1
+```
+
+The PowerShell launcher accepts `-Port 8766` and `-NoBrowser`. Set optional values using PowerShell environment variables; it does not source the POSIX `.env` file.
+
+**Portable command**
+
+`uv run oci-limits` opens the default browser. `uv run oci-limits --no-browser --port 8766` starts just the server. Direct invocation uses the current process environment and does not read `.env`. Stop with Ctrl+C. `uv build` builds the Python package; native standalone installers and hosted/container deployment are not part of v0.1.
+
+**Connection settings**
+
+| Variable | Purpose |
+| --- | --- |
+| `OCI_CONFIG_FILE` | Optional local config file; defaults to the normal OCI config location |
+| `OCI_LIMITS_PORT` | Local port; default 8765 |
+| `OCI_SUPPORT_DOMAIN_ID` | Optional identity-domain identifier needed by Support APIs for non-default domain users |
+
+Configure credentials with OCI's normal API-key setup outside this app. The profile picker shows names only. Private keys, config content, and signing never enter browser responses. API-key profiles are supported; session-token and workload-identity profiles are not supported in v0.1. Encrypted keys must already have a working SDK configuration; there is no interactive passphrase prompt in this version.
+
+**First workflow**
+
+1. Start in Demo workspace and search `A1 cores`.
+2. Choose Request increase, enter a new total and justification, then create the demo request.
+3. Add a comment in the request details.
+4. Try Quota policies → Review policy → Review changes → Apply demo change.
+5. Choose your OCI profile and Connect for live data. Create/comment/apply/withdraw controls perform real OCI writes in live mode; normal browsing is read-only.
+
+Live discovery first lists service names across all subscribed ready regions. On the first connection for a profile, choose services before fetching limit definitions and values. Use Services to load to select individual services, entire groups, All, None, or Common infrastructure. Grouping is a convenience heuristic, not an OCI category. Choices are stored per profile in this browser and applied automatically on later connections. Limit loading uses eight workers shared across selected service/region pairs. Stop scan keeps results already received and discards late responses; Refresh reloads only the selected services. Values arrive service by service. Availability loads when opening a resource and selecting a compartment. Quotas and requests load when their view opens. Full-tree usage scans and persistent caching are deferred.
+
+**Troubleshooting**
+
+No profiles: verify the local OCI config location and format, then restart. Authentication problems: check the API key, SDK profile values, key permissions, and supported auth mode. Missing resources: open Scan details; inaccessible compartments/services are reported separately from empty results. Support access can fail independently of Limits access. For CIMS access, complete Oracle support registration and ask the support administrator to grant the required privileges; modern Limits Increase API access is separate. A metadata mismatch requires selecting the matching support resource in the request form.
+
+A quota conflict means someone changed the policy. Copy your draft, close/reopen the policy, and reconcile before saving again. On an uncertain request/comment submission, refresh requests and inspect the outcome before starting another submission. Duplicate protection is in-memory per connection; it does not survive server restart, reconnect, or another browser session.
+
+Reloading the page preserves the current workspace while the server remains running. Reconnecting or restarting the server starts a new workspace and resets demo changes. Live changes remain in OCI. There is no disk cache, credential storage, or cloud deployment. Don't expose this development/local server through a proxy or tunnel.
+
+**Application logs**
+
+Open Application logs from the sidebar or an error message. It polls once per second while open and places recent events first. INFO (default) records connection, discovery, scan, and operation progress; WARNING records failures. DEBUG is available for additional diagnostic events. The level applies to this app process across profiles and tabs; it does not enable OCI SDK HTTP logging. Clear removes the shared in-memory buffer. Up to 2,000 entries are retained, with no log files written. Restarting resets logs and the logging level. Credentials and submission bodies are omitted/redacted; sanitized Oracle errors include status, explanation, and request ID.
+
+Support views load independently from the limit scan. Explicit rejected submissions (such as OCI 400) can be corrected and retried; uncertain outcomes remain protected from replay. If an SR fails, open logs and retain the error explanation and request ID for diagnosis. No test SR is sent to determine permissions.
+
+**Development and checks**
+
+```sh
+uv run pytest
+uv run ruff check .
+uv run ruff format --check .
+uv run python scripts/check_project.py .
+```
+
+The repository includes a structural checker for its local Python project contract. Automated tests use synthetic data and SDK mocks. Real tenancy and Support API verification depends on the account, permissions, and metadata returned by Oracle. No real support request is created by the test suite. With Node.js installed, run `node --test tests/test_scan_browser.cjs` for the browser-state race regressions (no network or browser required).
+
+
+The requests view includes the dedicated Limits Increase API and CIMS LIMIT incidents, labeled by source. Regular support-account access and limit-request access can differ. An empty CIMS list does not mean the tenancy has no limit requests. Sources are read independently; any failure appears in scan details and logs. Modern requests support viewing details/activity and withdrawing an in-progress request. Review the title, full request OCID and active profile before confirming withdrawal; it applies to every item in the request. Use the Console link for comments. Listings currently cover the tenancy root in the home region.
+
+Expand Details on a log entry for formatted parameters and response metadata; expanded entries remain open during live updates. API log entries include method, host/path, parameters, item count and Oracle request ID for each actual SDK call, including each page. Identity values and page tokens appear as stable hash references to compare calls without recording raw identifiers. The quota policy page links directly to Oracle's compartment quota documentation.

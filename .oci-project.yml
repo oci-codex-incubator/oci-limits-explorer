@@ -1,0 +1,11 @@
+standard_version: 1
+format: fastapi-js
+python: ">=3.12"
+oci_services:
+  - identity
+  - limits
+  - limits-increase
+  - quotas
+  - cims
+deployment: local
+exceptions: []
