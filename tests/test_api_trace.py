@@ -109,3 +109,39 @@ def test_create_trace_omits_private_body_and_credentials():
     routing = json.loads(entries[-1]["fields"]["body_routing"])
     assert routing["resources"][0]["requestedLimit"] == 20
     assert call.call_args.kwargs["body"] is body
+
+
+def test_modern_limit_create_trace_records_only_safe_routing_fields():
+    buffer.clear()
+    call = Mock(return_value=oci.response.Response(200, {}, None, None))
+    c = oci.limits_increase.LimitsIncreaseClient(
+        {"region": "us-ashburn-1"},
+        signer=Mock(spec=oci.auth.signers.SecurityTokenSigner),
+        retry_strategy=oci.retry.NoneRetryStrategy(),
+    )
+    c.base_client.call_api = call
+    c = instrument(c, "Test profile", "us-ashburn-1")
+    body = oci.limits_increase.models.CreateLimitsIncreaseRequestDetails(
+        display_name="Private title",
+        compartment_id="synthetic-tenancy",
+        justification="Private workload details",
+        limits_increase_item_requests=[
+            oci.limits_increase.models.CreateLimitsIncreaseItemRequestDetails(
+                service_name="compute", limit_name="cpu-count", region="us-ashburn-1", value=20
+            )
+        ],
+    )
+    c.create_limits_increase_request(body, opc_retry_token="private-retry-token")
+    entry = buffer.snapshot()["entries"][-1]
+    routing = json.loads(entry["fields"]["body_routing"])
+    assert routing["items"] == [
+        {
+            "serviceName": "compute",
+            "limitName": "cpu-count",
+            "region": "us-ashburn-1",
+            "scope": None,
+            "value": 20,
+            "questionCount": 0,
+        }
+    ]
+    assert "Private" not in json.dumps(entry)

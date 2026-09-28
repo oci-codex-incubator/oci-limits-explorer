@@ -10,16 +10,16 @@ Service limits are controlled by Oracle. Quota policies allocate resources withi
 | --- | --- |
 | Profiles | Select one API-key profile from your local OCI config; switch between live access and a synthetic demo. |
 | Limits explorer | Discover service names in subscribed, ready regions; choose services individually, by group, or with all/none/common presets before loading their definitions and values. Search by description/name and filter by service, region, and increase/quota eligibility. |
-| Loading | Eight workers process selected service/region pairs. Results appear progressively. Changing the selection replaces previous results; Refresh reloads the full selection. Stop scan retains completed results and rejects late responses. |
+| Loading | By default, eight workers process selected services in the tenancy home region only. Enable **Scan all subscribed regions** in Services to load when you need other regions. Results appear progressively. Changing the selection replaces previous results; Refresh reloads the full selection. Stop scan retains completed results and rejects late responses. |
 | Usage | Open a resource and select a compartment to fetch usage/availability on demand, where OCI supports it. Missing values remain unknown rather than becoming zero. |
-| Quota policies | List policies in the tenancy root and discovered accessible compartments, view statements, preview edits, and update an existing policy using its ETag. No quota creation/deletion UI. |
-| Modern limit requests | List requests through the **Limits Increase API**, follow pagination, view details/activity and exact request/item OCIDs, and withdraw an in-progress request after reviewing the action. Withdrawal applies to all items in the request and checks state and ETag. |
-| Legacy support requests | Also list CIMS incidents filtered to `LIMIT`. The Request increase form currently creates a **CIMS** limit incident using Oracle's support catalog; comments use the CIMS update API where writable. |
+| Quota policies | List tenancy-root policies in one API call, view statements, preview edits, and update an existing policy using its ETag. Policies with more than 100 statements are displayed read-only; use OCI Console or automation to update them. No quota creation/deletion UI. |
+| Modern limit requests | Create, list, and withdraw requests through the **Limits Increase API**. The form shows the limit's actual global, regional, or availability-domain scope, loads any OCI-required questions, and sends the request to the selected limit's region with an idempotency token. It follows pagination and shows details/activity and exact request/item OCIDs. Withdrawal applies to all items in the request and checks state and ETag. |
+| Legacy support requests | Also list CIMS incidents filtered to `LIMIT`; comments use the CIMS update API where writable. |
 | Logs | Live, newest-first application/API events with expandable formatted details. Includes operation, method, host/path, selected parameters, response counts, duration, and request IDs. Clear and DEBUG/INFO/WARNING/ERROR levels apply across this local process. |
 
-**Request scope:** both request sources use the tenancy root in the home region. They load independently from the limits scan and report source failures separately. Regular support-account access and modern limit-request access can differ; an empty CIMS response is not evidence that no modern limit requests exist.
+**Request scope:** request listings use the tenancy root in the home region. A new modern limit-increase request is submitted to the selected limit's region, and includes the limit's OCI scope (global, regional, or availability domain). Sources load independently from the limits scan and report failures separately. Regular support-account access and modern limit-request access can differ; an empty CIMS response is not evidence that no modern limit requests exist.
 
-**Current boundary:** creation through the modern Limits Increase API and comments on modern requests are not implemented. Use the OCI Console for those actions. The existing CIMS create path is implemented and mock-tested, but successful live creation has not been established; a reported OCI 400 remains unresolved. Live writes are never issued just to test permissions.
+**Current boundary:** comments on modern Limits Increase API requests are not implemented; use the OCI Console for those. CIMS support incidents remain readable and can be commented on where OCI marks them writable. Live writes are never issued just to test permissions.
 
 ## Get started
 
@@ -47,7 +47,7 @@ For shell/PowerShell launchers, environment files, package builds, and troublesh
 1. Configure an OCI user API key outside the app using [Oracle's API-key setup](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/apisigningkey.htm). Keep the private key on this computer and upload only the public key to OCI.
 2. Add a working profile to the standard `~/.oci/config` file (on Windows, under your user home). The SDK profile requires `user`, `tenancy`, `fingerprint`, `key_file`, and `region`; an encrypted key needs a working SDK passphrase configuration. See [SDK configuration](https://docs.oracle.com/en-us/iaas/Content/API/Concepts/sdkconfig.htm). This repository supplies no credentials.
 3. Ensure the user has the access described below and outbound HTTPS connectivity to OCI Identity, Limits, Quotas, Limits Increase, and CIMS endpoints for the applicable regions.
-4. Select the profile and **Connect**. On the first connection, choose **Services to load**, then load the selected services. Choices are remembered per profile in this browser. Later connections automatically apply saved choices.
+4. Select the profile and **Connect**. On the first connection, choose **Services to load**, then load the selected services. The default scan covers only the tenancy home region; enable **Scan all subscribed regions** there when needed. Choices are remembered per profile in this browser. Later connections automatically apply saved choices.
 5. Browse limits, open Quota policies, or open Increase requests. Confirm the active profile before submitting any live change.
 
 API-key authentication is the only implemented live mode. Session-token profiles, instance principals, and resource principals are not currently supported.
@@ -72,19 +72,25 @@ Allow group OCILimitsReaders to inspect compartments in tenancy
 Allow group OCILimitsReaders to inspect resource-availability in tenancy
 ```
 
+For the `LimitsUsers` group in the `Default` identity domain, the limit-inspection grant is:
+
+```text
+Allow group 'Default'/'LimitsUsers' to inspect limits in tenancy
+```
+
 The first two cover region subscriptions (`TENANCY_INSPECT`) and compartment discovery (`COMPARTMENT_INSPECT`). The third covers service names, limit definitions, and limit values at tenancy scope. For on-demand usage, additionally grant `read resource-availability` in the compartment(s) the user will inspect, or in tenancy if tenancy-wide usage visibility is intended. The catalog grant alone does not cover usage. Sources: [IAM operation permissions](https://docs.oracle.com/en-us/iaas/Content/Identity/policyreference/iampolicyreference.htm) and [service-limit permissions](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm).
 
 ### Quotas: grant viewing and editing separately
 
-Quota listing requires `QUOTA_INSPECT`; opening a policy requires `QUOTA_READ`; updating it requires `QUOTA_UPDATE`. Authorize the **compartment containing the quota policy**, which can be the tenancy root, rather than only a compartment named inside its statements.
+Quota listing requires `QUOTA_INSPECT`; opening a policy requires `QUOTA_READ`; updating it requires `QUOTA_UPDATE`. This app lists policies at the tenancy root, so authorize the tenancy root rather than only a compartment named inside a statement.
 
-For example, a quota editor restricted to an existing compartment can use:
+For a tenancy-root quota editor, use:
 
 ```text
-Allow group OCILimitsQuotaEditors to {QUOTA_INSPECT, QUOTA_READ, QUOTA_UPDATE} in compartment AppCompartment
+Allow group OCILimitsQuotaEditors to {QUOTA_INSPECT, QUOTA_READ, QUOTA_UPDATE} in tenancy
 ```
 
-For viewers, omit `QUOTA_UPDATE`. Use tenancy scope only when the intended policies require it. Creation and deletion permissions are unnecessary for the app's implemented quota editor. Sources: [quota authorization](https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/resourcequotas_authentication_and_authorization.htm) and [quota permission reference](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/quotaspolicyreference.htm).
+For viewers, omit `QUOTA_UPDATE`. Creation and deletion permissions are unnecessary for the app's implemented quota editor. Sources: [quota authorization](https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/resourcequotas_authentication_and_authorization.htm) and [quota permission reference](https://docs.oracle.com/en-us/iaas/Content/Identity/Reference/quotaspolicyreference.htm).
 
 ### Limit requests and CIMS support access
 

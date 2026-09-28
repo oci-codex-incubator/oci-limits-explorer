@@ -346,16 +346,16 @@ class Gateway:
 
     def quotas(self):
         client = self.client(oci.limits.QuotasClient, self.home)
-        rows, errors = [], []
-        for compartment in self.compartments:
-            try:
-                rows += [
-                    oci.util.to_dict(q) | {"container_name": compartment["name"]}
-                    for q in all_pages(client.list_quotas, compartment["id"])
-                ]
-            except Exception as exc:
-                errors.append(f"{compartment['name']}: {safe_error(exc)}")
-        return {"items": rows, "errors": errors}
+        compartment = next(
+            (compartment for compartment in self.compartments if compartment["id"] == self.tenancy),
+            self.compartments[0],
+        )
+        rows = [
+            {key: value for key, value in oci.util.to_dict(quota).items() if key != "statements"}
+            | {"container_name": compartment["name"]}
+            for quota in all_pages(client.list_quotas, self.tenancy)
+        ]
+        return {"items": rows, "errors": [], "scope": compartment["name"]}
 
     def quota(self, key):
         response = self.client(oci.limits.QuotasClient, self.home).get_quota(key)
@@ -481,32 +481,58 @@ class Gateway:
             )
         )
 
-    def create_request(self, row, target, justification, category, subcategory, issue):
-        m = oci.cims.models
-        item = m.CreateLimitItemDetails(
-            name=row["name"],
-            current_limit=int(row["value"]),
-            requested_limit=target,
-            category=m.CreateCategoryDetails(category_key=category),
-            sub_category=m.CreateSubCategoryDetails(sub_category_key=subcategory),
-            issue_type=m.CreateIssueTypeDetails(issue_type_key=issue) if issue else None,
+    def increase_questions(self, row):
+        questions = all_pages(
+            self.client(
+                oci.limits_increase.LimitsIncreaseClient, row["region"]
+            ).list_limits_increase_questions,
+            self.tenancy,
+            service_name=row["service"],
+            limit_name=row["name"],
         )
-        description = f"{justification}\n\nResource: {row['name']}\nRegion: {row['region']}"
-        if row.get("ad"):
-            description += f"\nAvailability domain: {row['ad']}"
-        body = m.CreateIncident(
+        return [oci.util.to_dict(question) for question in questions]
+
+    def create_request(self, row, target, justification, answers, operation_id):
+        questions = {question["id"]: question for question in self.increase_questions(row)}
+        answer_map = dict(answers)
+        if len(answer_map) != len(answers) or any(key not in questions for key in answer_map):
+            raise ValueError(
+                "The limit request questions changed. Reopen the request and answer them again."
+            )
+        missing = [
+            q["question_text"]
+            for q in questions.values()
+            if q.get("is_required") and not answer_map.get(q["id"])
+        ]
+        if missing:
+            raise ValueError("Answer all required OCI limit request questions before submitting.")
+        m = oci.limits_increase.models
+        item = m.CreateLimitsIncreaseItemRequestDetails(
+            service_name=row["service"],
+            limit_name=row["name"],
+            region=row["region"],
+            scope=row.get("ad"),
+            value=target,
+            questionnaire_response=[
+                m.LimitsIncreaseItemQuestionRequest(id=key, question_response=value)
+                for key, value in answers
+            ]
+            or None,
+        )
+        body = m.CreateLimitsIncreaseRequestDetails(
+            display_name=f"Increase {row.get('description') or row['name']} to {target}",
             compartment_id=self.tenancy,
-            problem_type="LIMIT",
-            ticket=m.CreateTicketDetails(
-                severity="LOW",
-                title=f"Increase {row['name']} to {target}",
-                description=description,
-                resource_list=[m.CreateResourceDetails(item=item, region=row["region"])],
-            ),
+            justification=justification,
+            limits_increase_item_requests=[item],
         )
-        return request_summary(
-            oci.util.to_dict(self.support().create_incident(body, **self.support_args()).data)
+        response = self.client(
+            oci.limits_increase.LimitsIncreaseClient, row["region"]
+        ).create_limits_increase_request(
+            body,
+            opc_retry_token=operation_id,
+            retry_strategy=oci.retry.NoneRetryStrategy(),
         )
+        return increase_summary(oci.util.to_dict(response.data))
 
     def comment(self, key, message):
         current = self.request(key)

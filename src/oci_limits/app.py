@@ -30,10 +30,12 @@ class Connect(BaseModel):
     mode: Literal["demo", "live"] = "live"
     auto_load: bool = True
     selected_services: list[str] | None = Field(default=None, max_length=2000)
+    scan_all_regions: bool = False
 
 
 class ScanSelection(BaseModel):
     selected_services: list[str] | None = Field(default=None, max_length=2000)
+    scan_all_regions: bool = False
 
 
 class LogSettings(BaseModel):
@@ -46,6 +48,12 @@ class Increase(BaseModel):
     justification: str = Field(min_length=10, max_length=10000)
     mapping_id: str = ""
     operation_id: str = Field(min_length=16, max_length=100)
+    answers: list["QuestionAnswer"] = Field(default_factory=list, max_length=100)
+
+
+class QuestionAnswer(BaseModel):
+    id: str = Field(min_length=1, max_length=1000)
+    response: str = Field(min_length=1, max_length=10000)
 
 
 class Comment(BaseModel):
@@ -102,6 +110,7 @@ class Workspace:
                 "compartments": [],
                 "services": [],
                 "selected_services": body.selected_services,
+                "scan_all_regions": body.scan_all_regions,
             }
         event("INFO", "Connecting workspace", profile=body.profile, mode=body.mode)
 
@@ -147,7 +156,7 @@ class Workspace:
                     services=len(self.data["services"]),
                 )
                 if body.auto_load:
-                    self.start_scan(body.selected_services, generation)
+                    self.start_scan(body.selected_services, generation, body.scan_all_regions)
             except Exception as exc:
                 with self.lock:
                     if self.generation != generation:
@@ -159,7 +168,7 @@ class Workspace:
         Thread(target=work, daemon=True).start()
         return {"context": generation}
 
-    def start_scan(self, selected_services, expected_context):
+    def start_scan(self, selected_services, expected_context, scan_all_regions=False):
         scan_id = str(uuid4())
         with self.lock:
             if expected_context != self.generation or not self.gateway:
@@ -172,6 +181,7 @@ class Workspace:
             known = {s["id"] for s in self.data["services"]}
             # Saved selections may contain services no longer exposed by this profile.
             selected = None if selected_services is None else sorted(set(selected_services) & known)
+            selected_regions = gateway.regions if scan_all_regions else [gateway.home]
             self.scan_id = scan_id
             self.data.update(
                 status="loading",
@@ -180,12 +190,15 @@ class Workspace:
                 completed=[],
                 errors=list(self.discovery_errors),
                 selected_services=selected,
+                selected_regions=selected_regions,
+                scan_all_regions=scan_all_regions,
             )
         event(
             "INFO",
             "Limit scan started",
             profile=profile,
             selected=len(known) if selected is None else len(selected),
+            regions=len(selected_regions),
             ignored=0 if selected is None else len(known - set(selected)),
         )
 
@@ -207,7 +220,12 @@ class Workspace:
 
         def work():
             try:
-                gateway.scan(publish, canceled, selected_services=selected)
+                gateway.scan(
+                    publish,
+                    canceled,
+                    regions=selected_regions,
+                    selected_services=selected,
+                )
                 with self.lock:
                     if canceled():
                         return
@@ -224,7 +242,13 @@ class Workspace:
                 event("WARNING", safe_error(exc), operation="scan", profile=profile)
 
         Thread(target=work, daemon=True).start()
-        return {"context": generation, "scan_id": scan_id, "selected_services": selected}
+        return {
+            "context": generation,
+            "scan_id": scan_id,
+            "selected_services": selected,
+            "selected_regions": selected_regions,
+            "scan_all_regions": scan_all_regions,
+        }
 
     def cancel_scan(self):
         with self.lock:
@@ -352,7 +376,7 @@ def create_app():
         started = monotonic()
         bodies = ()
         if operation == "create_request":
-            bodies = (args[2],)
+            bodies = (args[2], *(answer for _, answer in args[3]))
         elif operation == "comment":
             bodies = (args[1],)
         elif operation == "update_quota":
@@ -410,7 +434,9 @@ def create_app():
     def scan(body: ScanSelection, request: Request):
         ws = workspace(request)
         with ws.write_lock:
-            return ws.start_scan(body.selected_services, request.headers.get("x-context"))
+            return ws.start_scan(
+                body.selected_services, request.headers.get("x-context"), body.scan_all_regions
+            )
 
     @app.post("/api/scan/cancel")
     def cancel_scan(request: Request):
@@ -478,6 +504,11 @@ def create_app():
             ws.mappings = mappings
         return list(mappings.values())
 
+    @app.get("/api/request-questions")
+    def request_questions(request: Request, row_id: str):
+        ws = workspace(request)
+        return invoke(ws.gateway.increase_questions, ws.row(row_id))
+
     def write_once(ws, operation_id, action):
         # An uncertain failure is retained: retrying must not duplicate an external write.
         if operation_id in ws.operations:
@@ -510,10 +541,7 @@ def create_app():
                 raise HTTPException(
                     422, "Choose an eligible resource and a target above its current limit."
                 )
-            mapping = ws.mappings.get(body.mapping_id)
-            if ws.data["mode"] != "demo" and not mapping:
-                raise HTTPException(422, "Select a resource from the support catalog.")
-            mapping = mapping or {"category": "", "subcategory": "", "issue": None}
+            answers = [(answer.id, answer.response.strip()) for answer in body.answers]
             return write_once(
                 ws,
                 body.operation_id,
@@ -522,9 +550,8 @@ def create_app():
                     row,
                     body.target,
                     body.justification.strip(),
-                    mapping["category"],
-                    mapping["subcategory"],
-                    mapping["issue"],
+                    answers,
+                    body.operation_id,
                 ),
             )
 

@@ -7,8 +7,8 @@ Current scope: local, single-user Python/browser application. This file tracks f
 - [x] Python 3.12+ / uv project, FastAPI API, browser-native UI, loopback launcher, shell and PowerShell wrappers.
 - [x] API-key profile selection and isolated in-memory workspaces; synthetic demo.
 - [x] Search/filter limits, progressive loading, global/regional/AD display, on-demand compartment availability.
-- [x] Quota policy viewing, statement editing, before/after review and ETag protection.
-- [x] CIMS LIMIT list/details, catalog-based create payloads and comments (demo/mock verified; successful live creation remains unverified).
+- [x] Tenancy-root quota policy viewing, statement editing for policies up to 100 statements, before/after review and ETag protection. Larger policies remain view-only.
+- [x] CIMS LIMIT list/details and comments where writable.
 
 ## Completed — usability and API corrections
 
@@ -16,6 +16,7 @@ Current scope: local, single-user Python/browser application. This file tracks f
 - [x] Refresh fully reloads the selected set; old poll/scan results cannot restore superseded data.
 - [x] Eight workers shared across service/region jobs, with bounded read retries and partial failures.
 - [x] Dedicated Limits Increase API list/detail integration, full pagination, independent CIMS results and per-source errors.
+- [x] Limits Increase API creation, including OCI questions, idempotency, selected-region routing, and global/regional/AD scope display.
 - [x] Exact parent-request and resource-item OCIDs, readable source/status labels.
 - [x] Whole-request withdrawal for in-progress modern requests: review step, state check, ETag, retry token and session deduplication. No live withdrawal executed in verification.
 - [x] Compact explorer statistics and removal of promotional UI copy.
@@ -24,8 +25,6 @@ Current scope: local, single-user Python/browser application. This file tracks f
 
 ## Next — modern request workflows and authorization
 
-- [ ] Replace or complement CIMS creation with modern `CreateLimitsIncreaseRequest`: request items, subscriptions, service-specific questions and review.
-- [ ] Diagnose the reported CIMS create HTTP 400 using an explicitly authorized real workflow; do not label the legacy create path live-verified yet.
 - [ ] Add modern request comments through `PatchLimitsIncreaseRequest`, respecting Oracle's allowed state/support-activity conditions.
 - [ ] Validate and document minimal IAM grants for modern limit-request read/withdraw operations using a non-admin test identity; keep read and write roles separate.
 - [ ] Validate the documented discovery/availability/quota grants with restricted groups and root/child policy scopes.

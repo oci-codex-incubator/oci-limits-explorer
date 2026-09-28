@@ -192,7 +192,13 @@ class DemoGateway:
         }
 
     def quotas(self):
-        return {"items": [deepcopy(self.policy)], "errors": []}
+        return {
+            "items": [
+                {key: value for key, value in deepcopy(self.policy).items() if key != "statements"}
+            ],
+            "errors": [],
+            "scope": "Tenancy root",
+        }
 
     def quota(self, key):
         if key != self.policy["id"]:
@@ -229,7 +235,10 @@ class DemoGateway:
             }
         ]
 
-    def create_request(self, row, target, justification, category, subcategory, issue):
+    def increase_questions(self, row):
+        return []
+
+    def create_request(self, row, target, justification, answers, operation_id):
         ticket = {
             "id": str(uuid4()),
             "number": f"DEMO-{1043 + len(self.tickets) - 2}",

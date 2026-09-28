@@ -53,7 +53,7 @@ def test_discovery_does_not_fetch_limits_until_selected(client):
         state = client.get("/api/state").json()
         if state["status"] == "ready":
             break
-    assert len(state["rows"]) == 6
+    assert len(state["rows"]) == 2
     assert {r["service"] for r in state["rows"]} == {"vcn"}
     assert state["selected_services"] == ["vcn"]
 
@@ -223,8 +223,10 @@ def test_upstream_echo_of_submission_body_is_redacted(client, monkeypatch):
 
 
 def test_selection_replaces_all_rows_and_refresh_loads_full_selection(client):
-    def scan(selection):
-        result = client.post("/api/scan", json={"selected_services": selection}).json()
+    def scan(selection, scan_all_regions=False):
+        result = client.post(
+            "/api/scan", json={"selected_services": selection, "scan_all_regions": scan_all_regions}
+        ).json()
         deadline = monotonic() + 2
         while monotonic() < deadline:
             state = client.get("/api/state").json()
@@ -235,13 +237,17 @@ def test_selection_replaces_all_rows_and_refresh_loads_full_selection(client):
         pytest.fail("scan did not finish")
 
     before = scan(None)
-    assert len(before["rows"]) == 36
+    assert len(before["rows"]) == 12
+    assert before["scan_all_regions"] is False
     selected = scan(["vcn"])
-    assert len(selected["rows"]) == 6
+    assert len(selected["rows"]) == 2
     assert {r["service"] for r in selected["rows"]} == {"vcn"}
     refreshed = scan(selected["selected_services"])
-    assert len(refreshed["rows"]) == 6
+    assert len(refreshed["rows"]) == 2
     assert {r["id"] for r in refreshed["rows"]} == {r["id"] for r in selected["rows"]}
+    all_regions = scan(["vcn"], scan_all_regions=True)
+    assert len(all_regions["rows"]) == 6
+    assert all_regions["scan_all_regions"] is True
     assert scan([])["rows"] == []
 
 

@@ -25,7 +25,7 @@ test('old poll cannot restore previous rows or selection after replacement',asyn
   await run('oldPoll');
   assert.equal(run('state.rows.length'),0);
   assert.equal(run("state.selected_services.join(',')"),'vcn');
-  run(`resolveScan({scan_id:'new',selected_services:['vcn']});`);
+  run(`resolveScan({scan_id:'new',selected_services:['vcn'],selected_regions:['us-ashburn-1'],scan_all_regions:false});`);
   await run('replacement');
   assert.equal(run('state.scan_id'),'new');
   assert.equal(run('state.rows.length'),0);
@@ -33,11 +33,12 @@ test('old poll cannot restore previous rows or selection after replacement',asyn
 test('refresh fetches the full saved selection and clears prior results',async()=>{
   const run=setup();
   run(`let submitted;state.selected_services=['vcn']; api=async(path,opts)=>{
-    if(path==='scan'){submitted=JSON.parse(opts.body);return {scan_id:'new',selected_services:['vcn']};}
+    if(path==='scan'){submitted=JSON.parse(opts.body);return {scan_id:'new',selected_services:['vcn'],selected_regions:['us-ashburn-1'],scan_all_regions:false};}
     return {context:'test',scan_id:'new',rows:[{service:'vcn',name:'fresh'}],selected_services:['vcn'],status:'ready'};
   };`);
   await run('refreshScan()');
   assert.equal(run("submitted.selected_services.join(',')"),'vcn');
+  assert.equal(run('submitted.scan_all_regions'),false);
   assert.equal(run('state.rows[0].name'),'fresh');
   assert.equal(run('state.rows.length'),1);
 });

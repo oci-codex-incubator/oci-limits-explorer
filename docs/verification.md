@@ -2,11 +2,11 @@
 
 As of 2026-09-28, on macOS:
 
-- 35 Python tests pass: API session/origin/CSRF checks; pagination and both request sources; quota ETags; submission replay handling; stale scan results; selection replacement; bounded/redacted logging; withdrawal eligibility, ETag and retry-token payloads; eight-worker concurrency within one region.
+- 39 Python tests pass: API session/origin/CSRF checks; pagination and both request sources; quota ETags; modern-create question and selected-region routing; submission replay handling; stale scan results; selection replacement; bounded/redacted logging; withdrawal eligibility, ETag and retry-token payloads; home-region and all-region scan selection; eight-worker concurrency.
 - Two Node state-machine regressions pass: a prior browser poll cannot restore replaced data, and refresh loads the full selected set.
 - Ruff lint/format checks and the local project-contract checker pass.
 - Python wheel and source distribution build successfully.
-- Browser verification includes demo connect/search/filter/details, quota review/update, CIMS create/comment in demo, service selection, modern live request listing/details, compact layout, demo withdrawal, log expansion and preservation across live updates.
+- Browser verification includes demo connect/search/filter/details, quota review/update, service and region selection, modern live request listing/details, compact layout, demo withdrawal, log expansion and preservation across live updates.
 
 ## Live read-only observations
 
@@ -16,7 +16,7 @@ No account names, real identifiers, private request text, or credentials are inc
 
 ## Not verified
 
-- Successful live creation or commenting through CIMS; a user-reported creation HTTP 400 remains unresolved.
+- Successful live comment creation through CIMS and successful live modern request creation; these write paths are covered by demo data and mocked SDK responses only.
 - Live quota writes or live request withdrawal. These were tested with demo data and mocked SDK responses only.
 - A complete least-privilege policy set exercised by a restricted non-admin identity, particularly modern Limits Increase authorization.
 - Windows/Linux runtime behavior or native installers.

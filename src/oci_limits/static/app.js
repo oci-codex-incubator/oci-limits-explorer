@@ -8,6 +8,7 @@ let tickets=[], policies=[], listErrors=[], listLoading=false, listError='', lis
 let pollEpoch=0, scanChanging=false;
 let servicesPrompted='', logsTimer, logsEpoch=0, logCursor=0, logGeneration=null, logEntries=[];
 const PAGE_SIZE=12;
+const QUOTA_EDITOR_MAX_STATEMENTS=100;
 async function api(path, options={}) {
   const expected=context;
   const response=await fetch(`/api/${path}`, {...options, headers:{'Content-Type':'application/json','X-CSRF-Token':csrf,'X-Context':context,...options.headers}});
@@ -35,7 +36,7 @@ async function connect() {
   state={rows:[],regions:[],completed:[],compartments:[],status:'connecting',mode:demo?'demo':'live'};
   render();
   try {
-    const result=await api('connect',{method:'POST',body:JSON.stringify({profile:demo?'Demo':profile,mode:demo?'demo':'live',auto_load:demo||preference!==undefined,selected_services:preference??null})});
+    const result=await api('connect',{method:'POST',body:JSON.stringify({profile:demo?'Demo':profile,mode:demo?'demo':'live',auto_load:demo||preference!==undefined,selected_services:preference??null,scan_all_regions:loadRegionPreference(profile)})});
     context=result.context; await poll();
   } catch(e) { notice(e.message); }
   finally { $('#connect').disabled=false; }
@@ -81,7 +82,8 @@ function render() {
   const totalServices=state.services?.length||0;
   const chosen=state.selected_services==null?totalServices:state.selected_services.length;
   $('#selection-summary').hidden=!totalServices;
-  $('#selection-summary').textContent=`Loading scope: ${chosen} of ${totalServices} services selected · ${totalServices-chosen} ignored. Change this with Services to load.`;
+  const regionScope=state.scan_all_regions?'all subscribed regions':'home region only';
+  $('#selection-summary').textContent=`Loading scope: ${chosen} of ${totalServices} services selected · ${regionScope}. Change this with Services to load.`;
   if(view==='explorer') renderExplorer(); else renderList();
 }
 function renderExplorer() {
@@ -98,7 +100,7 @@ function setView(next) {
   document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n.dataset.view===view));
   const labels={explorer:['Limits explorer',''],requests:['Increase requests',''],quotas:['Quota policies','']};
   $('#title').textContent=$('#breadcrumb').textContent=labels[view][0]; $('#subtitle').textContent=labels[view][1];
-  $('#search').placeholder=view==='explorer'?'Search resources, services, or limit names…':view==='requests'?'Search request number, title, or status…':'Search policies, compartments, or statements…';
+  $('#search').placeholder=view==='explorer'?'Search resources, services, or limit names…':view==='requests'?'Search request number, title, or status…':'Search policy names and compartments…';
   listPending=false; render(); if(view!=='explorer') loadList();
 }
 async function loadList() {
@@ -115,7 +117,7 @@ async function loadList() {
 function renderList() {
   if(listLoading || listPending){$('#content').innerHTML='<div class="loading">Loading your workspace…</div>';return;}
   if(listError){$('#content').innerHTML=empty('This view needs attention',listError)+'<div class="list-retry"><button class="button secondary show-logs">View application logs</button><button id="retry-list" class="button secondary">Retry loading</button></div>'; $('#retry-list').onclick=loadList;$('#result-count').textContent='Could not load';return;}
-  const list=(view==='requests'?tickets:policies).filter(x=>searchMatch(JSON.stringify(x)));
+  const list=(view==='requests'?tickets:policies).filter(x=>searchMatch(view==='requests'?JSON.stringify(x):`${x.name||''} ${x.description||''} ${x.container_name||''}`));
   $('#result-count').textContent=`${list.length} ${view==='requests'?'limit increase requests':'quota policies'}`;
   if(!list.length){$('#content').innerHTML=empty(view==='requests'?(tickets.length?'No matching increase requests':'OCI returned no visible limit requests'):'No matching quota policies',view==='requests'?'Check Application logs for the API endpoint, filters, identity references, response count, and request ID. Visibility depends on the support identity and user groups.':'Connect a profile or adjust your search to see accessible policies.');return;}
   $('#content').innerHTML=list.map(x=>view==='requests'?`<article class="request-card"><div><div class="request-meta">${x.number?`<span class="code-name">${esc(x.number)}</span>`:''}<span class="source-label">${esc(x.source||'Demo')}</span><span class="pill ${['CLOSED','SUCCEEDED','CANCELED'].includes(x.status)?'closed':''}">${esc(displayStatus(x.status))}</span></div><h3><button class="resource-button" data-request="${esc(x.id)}">${esc(x.title)}</button></h3><p>${esc(x.description.slice(0,130))}${x.description.length>130?'…':''}</p></div><button class="row-action" data-request="${esc(x.id)}">View request →</button></article>`:`<article class="request-card"><div><span class="pill">${esc(x.container_name||'Quota policy')}</span><h3><button class="resource-button" data-quota="${esc(x.id)}">${esc(x.name)}</button></h3><p>${esc(x.description||'View policy statements and edit allocation rules.')}</p></div><button class="row-action" data-quota="${esc(x.id)}">Review policy →</button></article>`).join('');
@@ -127,7 +129,9 @@ function openDrawer(kicker, html) {
 }
 function closeDrawer(){drawerEpoch++;$('#drawer').close();}
 function rowFor(id){return state.rows.find(r=>r.id===id);}
-function resourceIntro(r){return `<h2 id="drawer-title">${esc(r.description)}</h2><p class="detail-name">${esc(r.name)}</p><p>${esc(r.service_label||r.service)} · ${esc(r.region)}${r.ad?` · ${esc(r.ad)}`:''}</p>`;}
+function limitScope(r){return r.scope==='GLOBAL'?'Global · all regions':r.scope==='AD'?`Availability domain · ${r.ad||'not returned by OCI'}`:`Region · ${r.region}`;}
+function increaseScope(r){return r.scope==='AD'?`<small>Scope</small><strong>Availability domain</strong><span class="scope-label">${esc(r.ad||'not returned by OCI')}</span>`:`<small>Scope</small><strong class="region-cell">${esc(limitScope(r))}</strong>`;}
+function resourceIntro(r, showScope=false){const adScope=showScope&&r.scope==='AD';return `<h2 id="drawer-title">${esc(r.description)}</h2><p class="detail-name">${esc(r.name)}</p><p>${esc(r.service_label||r.service)} · ${esc(adScope?'Availability domain':showScope?limitScope(r):r.region)}${showScope||!r.ad?'':` · ${esc(r.ad)}`}</p>${adScope?`<p class="scope-label">${esc(r.ad||'not returned by OCI')}</p>`:''}`;}
 async function detail(id) {
   const row=rowFor(id); if(!row)return;
   const epoch=openDrawer('RESOURCE DETAILS',`${resourceIntro(row)}<div class="detail-grid"><div><small>Service limit</small><strong>${fmt(row.value)}</strong></div><div><small>Scope</small><strong>${esc(row.scope)}</strong></div></div><label class="field"><span>Usage in compartment</span><select id="compartment">${optionList(state.compartments)}</select></label><div id="availability"><p>Loading usage…</p></div><button class="button" id="detail-increase" ${!row.increase?'disabled':''}>Request increase ↗</button><p class="form-footer">Usage and available allowance come from OCI. Unknown values are shown as a dash.</p>`);
@@ -144,24 +148,23 @@ async function detail(id) {
 }
 async function increase(id) {
   const row=rowFor(id);if(!row||!row.increase)return;
-  const operationId=crypto.randomUUID();let mappingReady=state.mode==='demo', mappingOptions=[];
-  const epoch=openDrawer('REQUEST A LIMIT INCREASE',`${resourceIntro(row)}<div class="callout">${state.mode==='demo'?'This is a demo request. Nothing will be sent to Oracle.':'Your resource and region are already selected. Review the target and send directly to Oracle Support.'}</div><form id="increase-form"><div class="detail-grid"><div><small>Current service limit</small><strong>${fmt(row.value)}</strong></div><div><small>Region</small><strong class="region-cell">${esc(row.region)}</strong></div></div><label class="field"><span>Requested total limit</span><input id="target" type="number" min="${Math.floor(row.value)+1}" step="1" required placeholder="e.g. ${Math.max(1,Math.ceil(row.value*1.5))}"><small>Enter the new total, not the amount to add.</small></label><label class="field"><span>Why do you need more capacity?</span><textarea id="justification" required minlength="10" maxlength="10000" placeholder="Tell Oracle what you’re building, the capacity you need, and when you need it."></textarea></label><div id="support-mapping">${state.mode==='demo'?'':'<p>Matching this limit to the support catalog…</p>'}</div><div id="duplicates"></div><div id="form-error"></div><button id="send-request" type="submit" class="button" ${mappingReady?'':'disabled'}>${state.mode==='demo'?'Create demo request':'Create increase request'} ↗</button><p class="form-footer">${state.mode==='demo'?'Demo changes last for this connection.':`Submitting creates a real support request using profile ${esc(state.profile)}. Oracle determines approval.`}</p></form>`);
+  const operationId=crypto.randomUUID();let questionsReady=state.mode==='demo';
+  const epoch=openDrawer('REQUEST A LIMIT INCREASE',`${resourceIntro(row,true)}<div class="callout">${state.mode==='demo'?'This is a demo request. Nothing will be sent to Oracle.':'Your resource and scope are already selected. Review the target and send directly to Oracle.'}</div><form id="increase-form"><div class="detail-grid"><div><small>Current service limit</small><strong>${fmt(row.value)}</strong></div><div>${increaseScope(row)}</div></div><label class="field"><span>Requested total limit</span><input id="target" type="number" min="${Math.floor(row.value)+1}" step="1" required placeholder="e.g. ${Math.max(1,Math.ceil(row.value*1.5))}"><small>Enter the new total, not the amount to add.</small></label><label class="field"><span>Why do you need more capacity?</span><textarea id="justification" required minlength="10" maxlength="10000" placeholder="Tell Oracle what you’re building, the capacity you need, and when you need it."></textarea></label><div id="increase-questions">${state.mode==='demo'?'':'<p>Checking OCI request requirements…</p>'}</div><div id="duplicates"></div><div id="form-error"></div><button id="send-request" type="submit" class="button" ${questionsReady?'':'disabled'}>${state.mode==='demo'?'Create demo request':'Create increase request'} ↗</button><p class="form-footer">${state.mode==='demo'?'Demo changes last for this connection.':`Submitting creates a real limit increase request using profile ${esc(state.profile)}. Oracle determines approval.`}</p></form>`);
   $('#increase-form').onsubmit=async e=>{
-    e.preventDefault();if(!mappingReady)return;
+    e.preventDefault();if(!questionsReady)return;
     const target=Number($('#target').value), justification=$('#justification').value;
-    const mappingId=$('#mapping')?.value||'';
+    const answers=[...document.querySelectorAll('[data-question-id]')].map(input=>({id:input.dataset.questionId,response:input.value.trim()})).filter(answer=>answer.response);
     $('#send-request').disabled=true;$('#send-request').textContent='Submitting…';$('#form-error').innerHTML='';
-    try{const result=await api('requests',{method:'POST',body:JSON.stringify({row_id:id,target,justification,mapping_id:mappingId,operation_id:operationId})});if(epoch!==drawerEpoch)return;
+    try{const result=await api('requests',{method:'POST',body:JSON.stringify({row_id:id,target,justification,answers,operation_id:operationId})});if(epoch!==drawerEpoch)return;
       toast(`${result.number||'Request'} created`);setView('requests');await showRequest(result.id);
     }catch(err){if(epoch!==drawerEpoch)return;$('#form-error').innerHTML=errorMarkup(err)+ '<p class="form-footer">If the outcome is uncertain, refresh requests before starting another submission.</p>';$('#send-request').disabled=false;$('#send-request').textContent='Retry submission';}
   };
   if(state.mode!=='demo') {
-    try { mappingOptions=await api('request-metadata');if(epoch!==drawerEpoch)return;
-      const match=mappingOptions.filter(m=>m.limit_id===row.name||m.name===row.name);
-      $('#support-mapping').innerHTML=`<label class="field"><span>Support resource ${match.length===1?'· matched':'· confirm selection'}</span><select id="mapping" required>${optionList(mappingOptions.map(m=>({id:m.id,name:m.label})),match.length===1?match[0].id:'','Select the matching support resource')}</select><small>${match.length===1?'Matched using OCI resource metadata.':'OCI did not provide one exact match. Confirm the matching resource before sending.'}</small></label>`;
-      mappingReady=mappingOptions.length>0;$('#send-request').disabled=!mappingReady;
-      if(!mappingReady)$('#support-mapping').innerHTML='<div class="error">No supported resource mappings were returned. Check your support access.</div>';
-    }catch(e){if(epoch===drawerEpoch)$('#support-mapping').innerHTML=errorMarkup(e);}
+    try { const questions=await api(`request-questions?row_id=${encodeURIComponent(id)}`);if(epoch!==drawerEpoch)return;
+      const questionFields=questions.map(question=>{const options=Object.entries(question.options||{});const type=question.question_type==='NUMBER'?'number':'text';const control=options.length?`<select data-question-id="${esc(question.id)}" ${question.is_required?'required':''}>${optionList(options.map(([id,name])=>({id,name})),'',question.is_required?'Select an answer':'No answer')}</select>`:`<input data-question-id="${esc(question.id)}" type="${type}" ${question.is_required?'required':''}>`;return `<label class="field"><span>${esc(question.question_text)}${question.is_required?' · required':''}</span>${control}</label>`;}).join('');
+      $('#increase-questions').innerHTML=questions.length?`<h3>Additional OCI request details</h3>${questionFields}`:'<p class="form-footer">No additional OCI details are required for this limit.</p>';
+      questionsReady=true;$('#send-request').disabled=false;
+    }catch(e){if(epoch===drawerEpoch)$('#increase-questions').innerHTML=errorMarkup(e);}
   }
   try{const existing=await api('requests');if(epoch!==drawerEpoch)return;
     const matches=existing.filter(t=>t.status==='ACTIVE'&&(t.resources||[]).some(r=>r.item?.name===row.name && r.region===row.region));
@@ -195,7 +198,9 @@ async function showRequest(id) {
 async function showQuota(id) {
   const epoch=openDrawer('QUOTA POLICY','<h2 id="drawer-title">Loading policy…</h2>');
   try{let policy=await api(`quota?key=${encodeURIComponent(id)}`);if(epoch!==drawerEpoch)return;
-    $('#drawer-body').innerHTML=`<h2 id="drawer-title">${esc(policy.name)}</h2><p>${esc(policy.description)}</p><div class="callout">Edit the policy statements below. You’ll review the change before it is applied.${state.mode==='demo'?' Demo changes stay in this workspace.':''}</div><form id="quota-form"><label class="field"><span>Quota statements · one per line</span><textarea id="statements" class="policy-editor" required>${esc((policy.statements||[]).join('\n'))}</textarea><small>Statement order matters. Keep unrelated rules intact.</small></label><div id="quota-preview"></div><div id="quota-error"></div><button class="button" id="save-quota" ${!policy.etag?'disabled':''}>Review changes</button></form>`;
+    const statementCount=(policy.statements||[]).length, editable=statementCount<=QUOTA_EDITOR_MAX_STATEMENTS;
+    $('#drawer-body').innerHTML=`<h2 id="drawer-title">${esc(policy.name)}</h2><p>${esc(policy.description)}</p>${editable?`<div class="callout">Edit the policy statements below. You’ll review the change before it is applied.${state.mode==='demo'?' Demo changes stay in this workspace.':''}</div><form id="quota-form"><label class="field"><span>Quota statements · one per line</span><textarea id="statements" class="policy-editor" required>${esc((policy.statements||[]).join('\n'))}</textarea><small>Statement order matters. Keep unrelated rules intact.</small></label><div id="quota-preview"></div><div id="quota-error"></div><button class="button" id="save-quota" ${!policy.etag?'disabled':''}>Review changes</button></form>`:`<div class="callout warning">This policy has ${fmt(statementCount)} statements. Editing is disabled because this UI supports updates of up to ${QUOTA_EDITOR_MAX_STATEMENTS} statements. Use OCI Console or automation for larger policies.</div><h3>Quota statements · view only</h3><pre class="pre">${esc((policy.statements||[]).join('\n'))}</pre>`}`;
+    if(!editable)return;
     let reviewed=null;
     $('#statements').oninput=()=>{reviewed=null;$('#quota-preview').innerHTML='';$('#save-quota').textContent='Review changes';};
     $('#quota-form').onsubmit=async e=>{
@@ -224,22 +229,26 @@ document.addEventListener('keydown',e=>{if(e.key==='/'&&!['INPUT','TEXTAREA','SE
 (async()=>{try{const data=await api('session');csrf=data.csrf;$('#profile').innerHTML='<option value="__demo__">Demo workspace</option>'+data.profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');if(data.profile_error)notice(data.profile_error); const existing=await api('state'); if(existing.context){context=existing.context;state=existing;$('#profile').value=state.mode==='demo'?'__demo__':state.profile;await poll();}else{$('#profile').value='__demo__';await connect();}}catch(e){notice(e.message);}})();
 
 function preferenceKey(profile) {return `oci-limits.services.v1.${profile}`;}
+function regionPreferenceKey(profile) {return `oci-limits.all-regions.v1.${profile}`;}
+function loadRegionPreference(profile) {
+  try{return JSON.parse(localStorage.getItem(regionPreferenceKey(profile))||'false')===true;}catch{return false;}
+}
 function loadServicePreference(profile) {
   try {const raw=localStorage.getItem(preferenceKey(profile)); if(raw===null)return undefined;
     const value=JSON.parse(raw);return value===null||Array.isArray(value)&&value.every(x=>typeof x==='string')?value:undefined;
   } catch {return undefined;}
 }
-async function replaceScan(selection) {
+async function replaceScan(selection, scanAllRegions=state.scan_all_regions??false) {
   if(scanChanging)throw new Error('A selection update is already in progress.');
   const epoch=++pollEpoch, current=context;
   clearTimeout(timer); scanChanging=true;
   // Invalidate old polls and remove every previously searchable row before the request.
-  state={...state,rows:[],completed:[],selected_services:selection,status:'loading',scan_id:null};
+  state={...state,rows:[],completed:[],selected_services:selection,scan_all_regions:scanAllRegions,status:'loading',scan_id:null};
   page=0;updateFilters();render();
   try {
-    const result=await api('scan',{method:'POST',body:JSON.stringify({selected_services:selection})});
+    const result=await api('scan',{method:'POST',body:JSON.stringify({selected_services:selection,scan_all_regions:scanAllRegions})});
     if(epoch!==pollEpoch || current!==context)return false;
-    state={...state,scan_id:result.scan_id,selected_services:result.selected_services};
+    state={...state,scan_id:result.scan_id,selected_services:result.selected_services,selected_regions:result.selected_regions,scan_all_regions:result.scan_all_regions};
     return true;
   } catch(e) {
     if(epoch===pollEpoch){state.status='error';notice(e.message);}
@@ -254,7 +263,7 @@ async function refreshScan() {
 function configureServices() {
   if(!state.services?.length){notice('Connect a profile to discover its service catalog first.');return;}
   const all=state.services, selected=new Set(state.selected_services??all.map(s=>s.id));
-  const epoch=openDrawer('LOADING PREFERENCES',`<h2 id="drawer-title">Services to load</h2><p>Skip services you don’t use before their limit data is fetched. Your choices are remembered for <strong>${esc(state.profile)}</strong> in this browser.</p><div class="service-presets"><button class="row-action" id="select-all-services">Select all</button><button class="row-action" id="select-no-services">Select none</button><button class="row-action" id="select-common-services">Common infrastructure</button></div><label class="field"><span>Find services</span><input id="service-search" type="search" placeholder="Search service name or group…"></label><div id="service-selection-count"></div><div id="service-groups"></div><div id="service-error"></div><div class="service-apply"><button class="button" id="apply-services">Load selected services</button><p>Groups are organizational shortcuts. Unselected services are skipped in every region. Existing requests and quota policies stay accessible.</p></div>`);
+  const epoch=openDrawer('LOADING PREFERENCES',`<h2 id="drawer-title">Services and regions to load</h2><p>Skip services you don’t use before their limit data is fetched. Your choices are remembered for <strong>${esc(state.profile)}</strong> in this browser.</p><label class="field"><span>Region coverage</span><label class="service-choice"><input id="scan-all-regions" type="checkbox" ${state.scan_all_regions?'checked':''}><span>Scan all subscribed regions<small>By default, scans only the tenancy home region. Enable this to load limits in other subscribed regions.</small></span></label></label><div class="service-presets"><button class="row-action" id="select-all-services">Select all</button><button class="row-action" id="select-no-services">Select none</button><button class="row-action" id="select-common-services">Common infrastructure</button></div><label class="field"><span>Find services</span><input id="service-search" type="search" placeholder="Search service name or group…"></label><div id="service-selection-count"></div><div id="service-groups"></div><div id="service-error"></div><div class="service-apply"><button class="button" id="apply-services">Load selected services</button><p>Groups are organizational shortcuts. Unselected services are skipped in every selected region. Existing requests and quota policies stay accessible.</p></div>`);
   function redraw(){
     const query=$('#service-search').value.toLowerCase().trim();
     const visible=all.filter(s=>`${s.id} ${s.name} ${s.group}`.toLowerCase().includes(query));
@@ -277,9 +286,9 @@ function configureServices() {
   $('#select-no-services').onclick=()=>{selected.clear();redraw();};
   $('#select-common-services').onclick=()=>{selected.clear();all.filter(s=>s.common).forEach(s=>selected.add(s.id));redraw();};
   $('#apply-services').onclick=async()=>{
-    const selection=selected.size===all.length?null:[...selected];$('#apply-services').disabled=true;
-    try{const applied=await replaceScan(selection);if(!applied)return;if(epoch!==drawerEpoch){await poll();return;}
-      try{localStorage.setItem(preferenceKey(state.mode==='demo'?'__demo__':state.profile),JSON.stringify(state.selected_services));}catch{toast('Selection applied; browser storage is unavailable so it cannot be remembered.');}
+    const selection=selected.size===all.length?null:[...selected], scanAllRegions=$('#scan-all-regions').checked;$('#apply-services').disabled=true;
+    try{const applied=await replaceScan(selection,scanAllRegions);if(!applied)return;if(epoch!==drawerEpoch){await poll();return;}
+      try{const preferenceProfile=state.mode==='demo'?'__demo__':state.profile;localStorage.setItem(preferenceKey(preferenceProfile),JSON.stringify(state.selected_services));localStorage.setItem(regionPreferenceKey(preferenceProfile),JSON.stringify(state.scan_all_regions));}catch{toast('Selection applied; browser storage is unavailable so it cannot be remembered.');}
       closeDrawer();await poll();
     }catch(e){if(epoch===drawerEpoch){$('#service-error').innerHTML=errorMarkup(e);$('#apply-services').disabled=false;}}
   };

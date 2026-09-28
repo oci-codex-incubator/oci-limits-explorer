@@ -115,6 +115,25 @@ def instrument(client, profile, region):
                     },
                     default=str,
                 )
+            elif operation == "create_limits_increase_request":
+                items = getattr(body, "limits_increase_item_requests", None) or []
+                details["body_routing"] = json.dumps(
+                    {
+                        "compartmentId": reference(getattr(body, "compartment_id", "")),
+                        "items": [
+                            {
+                                "serviceName": item.service_name,
+                                "limitName": item.limit_name,
+                                "region": item.region,
+                                "scope": item.scope,
+                                "value": item.value,
+                                "questionCount": len(item.questionnaire_response or []),
+                            }
+                            for item in items
+                        ],
+                    },
+                    default=str,
+                )
         started = monotonic()
         event("INFO", "OCI API call started", **details)
         try:

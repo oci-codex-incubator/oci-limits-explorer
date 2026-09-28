@@ -1,9 +1,10 @@
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import ANY, Mock
 
 import oci
+import pytest
 
-from oci_limits.services.oci_gateway import Gateway, all_pages, request_summary
+from oci_limits.services.oci_gateway import Gateway, all_pages, increase_summary, request_summary
 
 
 def gateway():
@@ -105,39 +106,84 @@ def test_availability_ad_parameter_and_fractional_values():
     assert c.get_resource_availability.call_args.kwargs["availability_domain"] == "AD-one"
 
 
-def test_support_create_and_comment_use_correct_sdk_models():
+def test_limit_increase_create_uses_modern_sdk_models_and_retry_token():
     g = gateway()
     c = Mock()
     response = oci.response.Response(
         200,
         {},
-        oci.cims.models.Incident(
-            key="synthetic-ticket",
-            is_write_permitted=True,
-            ticket=oci.cims.models.Ticket(title="Test increase", lifecycle_state="ACTIVE"),
-        ),
+        oci.limits_increase.models.LimitsIncreaseRequest(id="synthetic-request"),
         None,
     )
-    c.create_incident.return_value = c.get_incident.return_value = (
-        c.update_incident.return_value
-    ) = response
-    g.support = Mock(return_value=c)
-    row = {"name": "cpu-count", "value": 20, "region": g.home, "ad": "AD-one"}
-    g.create_request(row, 40, "Scale up the test workload", "compute", "cpu", "AD-one")
-    payload = c.create_incident.call_args.args[0]
-    assert payload.problem_type == "LIMIT"
-    item = payload.ticket.resource_list[0].item
-    assert item.type == "limit"
-    assert item.requested_limit == 40
-    assert item.category.category_key == "compute"
-    assert item.sub_category.sub_category_key == "cpu"
-    assert item.issue_type.issue_type_key == "AD-one"
-    assert "AD-one" in payload.ticket.description
-    assert c.create_incident.call_args.kwargs["ocid"] == "synthetic-user"
-    g.comment("synthetic-ticket", "Additional context")
-    update = c.update_incident.call_args.args[1]
-    assert update.ticket.resource.item.activity_type == "UPDATE"
-    assert update.ticket.resource.item.comments == "Additional context"
+    c.create_limits_increase_request.return_value = response
+    c.list_limits_increase_questions.return_value = oci.response.Response(200, {}, [], None)
+    g.client = Mock(return_value=c)
+    row = {
+        "service": "compute",
+        "name": "cpu-count",
+        "value": 20,
+        "region": "us-phoenix-1",
+        "ad": "AD-one",
+    }
+    result = g.create_request(row, 40, "Scale up the test workload", [], "unique-operation-token")
+    payload = c.create_limits_increase_request.call_args.args[0]
+    assert payload.compartment_id == "synthetic-tenancy"
+    item = payload.limits_increase_item_requests[0]
+    assert item.service_name == "compute"
+    assert item.limit_name == "cpu-count"
+    assert item.region == "us-phoenix-1"
+    assert item.scope == "AD-one"
+    assert item.value == 40
+    assert (
+        c.create_limits_increase_request.call_args.kwargs["opc_retry_token"]
+        == "unique-operation-token"
+    )
+    assert isinstance(
+        c.create_limits_increase_request.call_args.kwargs["retry_strategy"],
+        oci.retry.NoneRetryStrategy,
+    )
+    assert [call.args[1] for call in g.client.call_args_list] == ["us-phoenix-1", "us-phoenix-1"]
+    assert result == increase_summary(oci.util.to_dict(response.data))
+
+
+def test_limit_increase_create_requires_current_oci_question_answers():
+    g = gateway()
+    c = Mock()
+    c.create_limits_increase_request.return_value = oci.response.Response(
+        200, {}, oci.limits_increase.models.LimitsIncreaseRequest(id="synthetic-request"), None
+    )
+    c.list_limits_increase_questions.return_value = oci.response.Response(
+        200,
+        {},
+        [
+            oci.limits_increase.models.LimitsIncreaseQuestionSummary(
+                id="question-one",
+                service="compute",
+                limit_name="cpu-count",
+                question_text="Which processor generation?",
+                question_type="TEXT",
+                is_required=True,
+            )
+        ],
+        None,
+    )
+    g.client = Mock(return_value=c)
+    row = {"service": "compute", "name": "cpu-count", "value": 20, "region": g.home}
+    with pytest.raises(ValueError, match="Answer all required"):
+        g.create_request(row, 40, "Scale up the test workload", [], "unique-operation-token")
+    g.create_request(
+        row,
+        40,
+        "Scale up the test workload",
+        [("question-one", "E5")],
+        "unique-operation-token",
+    )
+    answer = (
+        c.create_limits_increase_request.call_args.args[0]
+        .limits_increase_item_requests[0]
+        .questionnaire_response[0]
+    )
+    assert (answer.id, answer.question_response) == ("question-one", "E5")
 
 
 def test_support_activities_are_renderable_comments():
@@ -172,6 +218,29 @@ def test_quota_update_uses_home_region_and_original_etag():
     g.update_quota("synthetic-quota", ["statement"], "old")
     assert c.update_quota.call_args.kwargs["if_match"] == "old"
     assert g.client.call_args.args[1] == g.home
+
+
+def test_quota_listing_excludes_policy_statements_until_detail_is_opened():
+    g = gateway()
+    g.compartments.append({"id": "synthetic-child", "name": "Child"})
+    c = Mock()
+    c.list_quotas.return_value = oci.response.Response(
+        200,
+        {},
+        [
+            oci.limits.models.Quota(
+                id="synthetic-quota", name="Large policy", statements=["rule"] * 2000
+            )
+        ],
+        None,
+    )
+    g.client = Mock(return_value=c)
+    listing = g.quotas()
+    assert listing["errors"] == []
+    assert listing["items"][0]["name"] == "Large policy"
+    assert listing["items"][0]["container_name"] == "Root"
+    assert "statements" not in listing["items"][0]
+    c.list_quotas.assert_called_once_with("synthetic-tenancy", retry_strategy=ANY)
 
 
 def test_new_limit_request_collection_pagination_and_details():

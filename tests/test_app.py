@@ -43,7 +43,7 @@ def test_session_origin_and_csrf_boundary(client):
 
 def test_demo_isolated_and_unknown_usage_preserved(client):
     rows = client.get("/api/state").json()["rows"]
-    assert len(rows) == 36
+    assert len(rows) == 12
     unknown = next(r for r in rows if not r["availability_supported"])
     assert client.get(
         "/api/availability", params={"row_id": unknown["id"], "compartment": "demo-root"}
@@ -116,6 +116,16 @@ def test_quota_conflict_preserves_existing_document(client):
     assert client.put("/api/quota", params={"key": "demo-quota"}, json=body).status_code >= 400
     current = client.get("/api/quota", params={"key": "demo-quota"}).json()
     assert "to 30" in current["statements"][0]
+
+
+def test_quota_update_rejects_policies_larger_than_editor_limit(client):
+    policy = client.get("/api/quota", params={"key": "demo-quota"}).json()
+    response = client.put(
+        "/api/quota",
+        params={"key": "demo-quota"},
+        json={"statements": ["statement"] * 101, "etag": policy["etag"]},
+    )
+    assert response.status_code == 422
 
 
 def test_uncertain_write_not_replayed(client, monkeypatch):

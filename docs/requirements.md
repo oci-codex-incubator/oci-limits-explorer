@@ -14,14 +14,15 @@ Python 3.12+, uv, a browser, and an OCI API-key profile for live access. Demo ne
 | Compartment picker | Identity `list_compartments` with subtree and `ACCESSIBLE` | Tenancy subtree; `COMPARTMENT_INSPECT` for discoverable compartments. Denial is reported as partial discovery. |
 | Limit catalog | Limits `list_services`, `list_limit_definitions`, `list_limit_values` | Subscribed ready regions; `inspect resource-availability` at tenancy scope. |
 | Resource details | Limits `get_resource_availability` | Selected compartment; `read resource-availability`. AD parameter is included for AD-scoped rows. |
-| Quota list/details | Quotas `list_quotas`, `get_quota` | Home-region endpoint, policy-containing compartment; `QUOTA_INSPECT` / `QUOTA_READ`. |
-| Quota edit | Quotas `update_quota` | Policy-containing compartment; `QUOTA_UPDATE`; original ETag supplied. |
+| Quota list/details | Quotas `list_quotas`, `get_quota` | Home-region endpoint, tenancy root; `QUOTA_INSPECT` / `QUOTA_READ`. Listing omits statements until detail is opened. |
+| Quota edit | Quotas `update_quota` | Tenancy-root policy; `QUOTA_UPDATE`; original ETag supplied. The UI permits updates only through 100 statements. |
 | Modern requests | Limits Increase `list_limits_increase_requests`, `get_limits_increase_request` | Tenancy root in home region. Confirm authorization for these operations with your administrator; a minimal IAM recipe is not yet verified. |
+| Modern request create | Limits Increase `list_limits_increase_questions`, `create_limits_increase_request` | Tenancy root; questions and create calls use the selected limit's region. The request item preserves the limit's global, regional, or AD scope. |
 | Modern withdrawal | Limits Increase `cancel_limits_increase_request` | Request in home region. Separate write authorization; app requires IN_PROGRESS and a matching ETag. Cancels all request items. |
 | Legacy requests | CIMS `list_incidents`, `get_incident`, `list_incident_resource_types` | Tenancy root/home region, `LIMIT` problem type, configured API-key user; applicable support registration and user-group visibility. |
 | Legacy create/comment | CIMS `create_incident`, `update_incident` | Applicable support create/edit privileges; no successful live create verification claimed. |
 
-CIMS receives user and home-region context and optional `OCI_SUPPORT_DOMAIN_ID`. That variable is process-wide. Support-account registration is not equivalent to IAM access to the separate Limits Increase API. Modern create/comments, quota create/delete, resource-principal authentication, and hosted access are outside current scope.
+CIMS receives user and home-region context and optional `OCI_SUPPORT_DOMAIN_ID`. That variable is process-wide. Support-account registration is not equivalent to IAM access to the separate Limits Increase API. Modern comments, quota create/delete, resource-principal authentication, and hosted access are outside current scope.
 
 ## Source references
 
