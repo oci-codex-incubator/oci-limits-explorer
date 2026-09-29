@@ -143,7 +143,7 @@ def test_limit_increase_create_uses_modern_sdk_models_and_retry_token():
         oci.retry.NoneRetryStrategy,
     )
     assert [call.args[1] for call in g.client.call_args_list] == ["us-phoenix-1", "us-phoenix-1"]
-    assert result == increase_summary(oci.util.to_dict(response.data))
+    assert result == increase_summary(oci.util.to_dict(response.data), row["region"])
 
 
 def test_limit_increase_create_requires_current_oci_question_answers():
@@ -247,6 +247,7 @@ def test_new_limit_request_collection_pagination_and_details():
     g = gateway()
     m = oci.limits_increase.models
     c = Mock()
+    g.regions = [g.home]
     c.list_limits_increase_requests.side_effect = [
         oci.response.Response(
             200,
@@ -303,7 +304,8 @@ def test_new_limit_request_collection_pagination_and_details():
     g.support = Mock(return_value=legacy)
     listing = g.request_listing()
     assert len(listing["items"]) == 2
-    assert listing["items"][0]["id"] == "limits-increase:new-one"
+    assert listing["items"][0]["id"] == "limits-increase:us-ashburn-1:new-one"
+    assert listing["items"][0]["request_region"] == "us-ashburn-1"
     assert listing["items"][0]["status"] == "IN_PROGRESS"
     assert c.list_limits_increase_requests.call_args.kwargs["page"] == "next"
     details = g.request("limits-increase:new-one")
@@ -315,6 +317,7 @@ def test_new_limit_request_collection_pagination_and_details():
 
 def test_legacy_support_failure_does_not_hide_new_requests():
     g = gateway()
+    g.regions = [g.home]
     c = Mock()
     c.list_limits_increase_requests.return_value = oci.response.Response(
         200,
@@ -434,3 +437,57 @@ def test_scan_uses_eight_workers_even_for_one_region():
     assert not thread.is_alive()
     assert c.list_limit_definitions.call_count == 12
     assert [v for k, v in events if k == "completed"] == [g.home]
+
+
+def test_nonhome_created_request_keeps_endpoint_for_details_and_withdrawal():
+    g = gateway()
+    c = Mock()
+    m = oci.limits_increase.models
+    c.list_limits_increase_questions.return_value = oci.response.Response(200, {}, [], None)
+    c.create_limits_increase_request.return_value = oci.response.Response(
+        200, {}, m.LimitsIncreaseRequest(id="regional-request"), None
+    )
+    c.get_limits_increase_request.return_value = oci.response.Response(
+        200,
+        {"etag": "v1"},
+        m.LimitsIncreaseRequest(id="regional-request", lifecycle_state="IN_PROGRESS"),
+        None,
+    )
+    c.cancel_limits_increase_request.return_value = oci.response.Response(202, {}, None, None)
+    g.client = Mock(return_value=c)
+    row = {"service": "compute", "name": "cpu", "region": "us-phoenix-1"}
+    created = g.create_request(row, 40, "Synthetic request", [], "create-token")
+    detail = g.request(created["id"])
+    g.withdraw(detail["id"], "v1", "withdraw-token")
+    assert all(call.args[1] == "us-phoenix-1" for call in g.client.call_args_list)
+    c.get_limits_increase_request.assert_called_with("regional-request")
+    assert detail["request_region"] == "us-phoenix-1"
+
+
+def test_regional_listing_preserves_endpoint_and_partial_failures():
+    g = gateway()
+    home, regional, legacy = Mock(), Mock(), Mock()
+    home.list_limits_increase_requests.side_effect = oci.exceptions.ServiceError(
+        403, "NotAuthorized", {}, "No access"
+    )
+    regional.list_limits_increase_requests.return_value = oci.response.Response(
+        200,
+        {},
+        oci.limits_increase.models.LimitsIncreaseRequestCollection(
+            items=[oci.limits_increase.models.LimitsIncreaseRequestSummary(id="regional-id")]
+        ),
+        None,
+    )
+    legacy.list_incidents.return_value = oci.response.Response(200, {}, [], None)
+    g.support = Mock(return_value=legacy)
+    g.client = Mock(side_effect=lambda cls, region: home if region == g.home else regional)
+    listing = g.request_listing()
+    assert [c.args[1] for c in g.client.call_args_list] == g.regions
+    assert listing["items"][0]["id"] == "limits-increase:us-phoenix-1:regional-id"
+    assert listing["items"][0]["request_region"] == "us-phoenix-1"
+    assert listing["items"][0]["source"] == "Limits Increase API"
+    assert len(listing["errors"]) == 1
+    assert "us-ashburn-1" in listing["errors"][0]
+    assert not listing["all_sources_failed"]
+    with pytest.raises(ValueError):
+        g.request("limits-increase:unknown-region:regional-id")

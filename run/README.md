@@ -1,6 +1,6 @@
 # Running locally
 
-See the [main README](../README.md) for the current feature boundaries, OCI setup, and tenancy permissions, and [ROADMAP.md](../ROADMAP.md) for milestones and TODOs.
+See the [main README](../README.md) for current features and setup, [TODO.md](../TODO.md) for unfinished work, and [ARCHITECTURE.md](../ARCHITECTURE.md) for the application design.
 
 Install Python 3.12+ and uv. Run `uv sync` from the repository. The app binds only to `127.0.0.1`; use one local process, not multiple web-server workers.
 
@@ -72,6 +72,6 @@ uv run python scripts/check_project.py .
 The repository includes a structural checker for its local Python project contract. Automated tests use synthetic data and SDK mocks. Real tenancy and Support API verification depends on the account, permissions, and metadata returned by Oracle. No real support request is created by the test suite. With Node.js installed, run `node --test tests/test_scan_browser.cjs` for the browser-state race regressions (no network or browser required).
 
 
-The requests view includes the dedicated Limits Increase API and CIMS LIMIT incidents, labeled by source. Regular support-account access and limit-request access can differ. An empty CIMS list does not mean the tenancy has no limit requests. Sources are read independently; any failure appears in scan details and logs. Modern requests support viewing details/activity and withdrawing an in-progress request. Review the title, full request OCID and active profile before confirming withdrawal; it applies to every item in the request. Use the Console link for comments. Listings currently cover the tenancy root in the home region.
+The requests view includes the dedicated Limits Increase API and CIMS LIMIT incidents, labeled by source. Regular support-account access and limit-request access can differ. An empty CIMS list does not mean the tenancy has no limit requests. Sources are read independently; any failure appears in scan details and logs. Modern requests support viewing details/activity and withdrawing an in-progress request. Review the title, full request OCID and active profile before confirming withdrawal; it applies to every item in the request. Use the Console link for comments. Modern requests list at the tenancy root across subscribed ready regions; CIMS incidents use the home region. Modern create, detail, and withdrawal calls use the selected limit or request region.
 
 Expand Details on a log entry for formatted parameters and response metadata; expanded entries remain open during live updates. API log entries include method, host/path, parameters, item count and Oracle request ID for each actual SDK call, including each page. Identity values and page tokens appear as stable hash references to compare calls without recording raw identifiers. The quota policy page links directly to Oracle's compartment quota documentation.

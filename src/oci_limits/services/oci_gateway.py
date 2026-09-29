@@ -112,10 +112,11 @@ def request_summary(data):
     }
 
 
-def increase_summary(data):
+def increase_summary(data, region=None):
     items = data.get("limits_increase_item_requests") or []
     return {
-        "id": "limits-increase:" + data["id"],
+        "id": "limits-increase:" + (region + ":" if region else "") + data["id"],
+        "request_region": region,
         "number": None,
         "ocid": data["id"],
         "withdrawable": data.get("lifecycle_state") == "IN_PROGRESS",
@@ -379,19 +380,22 @@ class Gateway:
 
     def request_listing(self):
         rows, errors = [], []
-        for source, fetch, convert in [
+        sources = [
             (
-                "Limits Increase API",
-                lambda: all_pages(
+                f"Limits Increase API ({region})",
+                lambda region=region: all_pages(
                     self.client(
-                        oci.limits_increase.LimitsIncreaseClient, self.home
+                        oci.limits_increase.LimitsIncreaseClient, region
                     ).list_limits_increase_requests,
                     self.tenancy,
                     sort_by="timeCreated",
                     sort_order="DESC",
                 ),
-                increase_summary,
-            ),
+                lambda data, region=region: increase_summary(data, region),
+                region,
+            )
+            for region in dict.fromkeys([self.home, *self.regions])
+        ] + [
             (
                 "CIMS incidents",
                 lambda: all_pages(
@@ -401,18 +405,28 @@ class Gateway:
                     **self.support_args(),
                 ),
                 request_summary,
+                self.home,
             ),
-        ]:
+        ]
+        for source, fetch, convert, region in sources:
             try:
                 data = fetch()
-                rows.extend(convert(oci.util.to_dict(d)) | {"source": source} for d in data)
+                for entry in data:
+                    item = convert(oci.util.to_dict(entry))
+                    item["request_region"] = item.get("request_region") or region
+                    item["source"] = (
+                        "Limits Increase API"
+                        if source.startswith("Limits Increase")
+                        else source
+                    )
+                    rows.append(item)
                 event(
                     "INFO",
                     "Request source loaded",
                     source=source,
                     items=len(data),
                     profile=getattr(self, "profile", None),
-                    region=self.home,
+                    region=region,
                     scope="tenancy root",
                 )
             except Exception as exc:
@@ -422,20 +436,30 @@ class Gateway:
         return {
             "items": rows,
             "errors": errors,
-            "all_sources_failed": len(errors) == 2,
-            "scope": "Tenancy root in the home region; Limits Increase API and CIMS LIMIT incidents",
+            "all_sources_failed": len(errors) == len(sources),
+            "scope": "Tenancy root across subscribed ready regions; CIMS LIMIT incidents in the home region",
         }
 
     def requests(self):
         return self.request_listing()["items"]
 
+    def request_location(self, key):
+        value = key.removeprefix("limits-increase:")
+        if ":" not in value:
+            return self.home, value  # Compatibility for older home-region links.
+        region, request_id = value.split(":", 1)
+        if region not in {self.home, *self.regions} or not request_id:
+            raise ValueError("Invalid request region or identifier")
+        return region, request_id
+
     def request(self, key):
         if key.startswith("limits-increase:"):
+            region, request_id = self.request_location(key)
             response = self.client(
-                oci.limits_increase.LimitsIncreaseClient, self.home
-            ).get_limits_increase_request(key.removeprefix("limits-increase:"))
+                oci.limits_increase.LimitsIncreaseClient, region
+            ).get_limits_increase_request(request_id)
             data = oci.util.to_dict(response.data)
-            return increase_summary(data) | {
+            return increase_summary(data, region) | {
                 "detail": data,
                 "home_region": self.home,
                 "etag": response.headers.get("etag"),
@@ -457,16 +481,17 @@ class Gateway:
             raise RequestConflict("This request is no longer in progress. Refresh its details.")
         if not etag or current.get("etag") != etag:
             raise RequestConflict("The request changed. Reopen its details before withdrawing.")
+        region, request_id = self.request_location(key)
         response = self.client(
-            oci.limits_increase.LimitsIncreaseClient, self.home
+            oci.limits_increase.LimitsIncreaseClient, region
         ).cancel_limits_increase_request(
-            key.removeprefix("limits-increase:"),
+            request_id,
             if_match=etag,
             opc_retry_token=operation_id,
             retry_strategy=oci.retry.NoneRetryStrategy(),
         )
         return (
-            increase_summary(oci.util.to_dict(response.data))
+            increase_summary(oci.util.to_dict(response.data), region)
             if response.data
             else {"id": key, "status": "WITHDRAWING"}
         )
@@ -532,7 +557,7 @@ class Gateway:
             opc_retry_token=operation_id,
             retry_strategy=oci.retry.NoneRetryStrategy(),
         )
-        return increase_summary(oci.util.to_dict(response.data))
+        return increase_summary(oci.util.to_dict(response.data), row["region"])
 
     def comment(self, key, message):
         current = self.request(key)

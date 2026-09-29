@@ -42,3 +42,14 @@ test('refresh fetches the full saved selection and clears prior results',async()
   assert.equal(run('state.rows[0].name'),'fresh');
   assert.equal(run('state.rows.length'),1);
 });
+test('request region picker includes subscribed and request-specific regions',()=>{
+  const run=setup();
+  run(`state={regions:['us-ashburn-1','us-phoenix-1']};tickets=[{request_region:'me-riyadh-1',resources:[]}];
+    $('#request-region').value='me-riyadh-1';updateRequestRegions();`);
+  const options=run("$('#request-region').innerHTML");
+  assert.match(options,/All regions/);
+  assert.match(options,/us-ashburn-1/);
+  assert.match(options,/us-phoenix-1/);
+  assert.match(options,/me-riyadh-1/);
+  assert.match(options,/me-riyadh-1[^>]*selected/);
+});
