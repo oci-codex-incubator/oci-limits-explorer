@@ -1,5 +1,6 @@
 """Local API and UI boundary. One isolated workspace per browser session."""
 
+import os
 import secrets
 from copy import deepcopy
 from datetime import UTC, datetime
@@ -20,13 +21,20 @@ from .services.app_logs import buffer as log_buffer
 from .services.app_logs import context as log_context
 from .services.app_logs import event, sensitive_text, set_level
 from .services.demo import DemoGateway
-from .services.oci_gateway import Gateway, QuotaConflict, RequestConflict, profiles, safe_error
+from .services.oci_gateway import (
+    Gateway,
+    QuotaConflict,
+    RequestConflict,
+    profiles,
+    resource_principal_enabled,
+    safe_error,
+)
 
 BASE = Path(__file__).parent
 
 
 class Connect(BaseModel):
-    profile: str = Field(min_length=1, max_length=200)
+    profile: str = Field(default="", max_length=200)
     mode: Literal["demo", "live"] = "live"
     auto_load: bool = True
     selected_services: list[str] | None = Field(default=None, max_length=2000)
@@ -69,6 +77,19 @@ class Withdraw(BaseModel):
 class QuotaEdit(BaseModel):
     statements: list[str] = Field(min_length=1, max_length=100)
     etag: str = Field(min_length=1)
+
+
+class QuotaCreate(BaseModel):
+    compartment_id: str = Field(min_length=1, max_length=255)
+    name: str = Field(min_length=1, max_length=255)
+    description: str = Field(min_length=1, max_length=1000)
+    statements: list[str] = Field(min_length=1, max_length=100)
+    operation_id: str = Field(min_length=16, max_length=100)
+
+
+class QuotaDelete(BaseModel):
+    etag: str = Field(min_length=1, max_length=1000)
+    operation_id: str = Field(min_length=16, max_length=100)
 
 
 class Workspace:
@@ -126,6 +147,10 @@ class Workspace:
                         regions=gateway.regions,
                         compartments=gateway.compartments,
                         default_region=gateway.profile_region,
+                        tenancy_name=getattr(gateway, "tenancy_name", None),
+                        identity_mode=(
+                            "resource_principal" if resource_principal_enabled() else "profile"
+                        ),
                     )
                     if gateway.discovery_error:
                         self.data["errors"].append(gateway.discovery_error)
@@ -300,7 +325,14 @@ def flatten_metadata(data):
 def create_app():
     app = FastAPI(title="OCI Limits Explorer", docs_url=None, redoc_url=None, openapi_url=None)
     app.add_middleware(
-        TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost", "[::1]", "testserver"]
+        TrustedHostMiddleware,
+        allowed_hosts=[
+            "127.0.0.1",
+            "localhost",
+            "[::1]",
+            "testserver",
+            *filter(None, os.getenv("OCI_LIMITS_ALLOWED_HOSTS", "").split(",")),
+        ],
     )
     sessions = {}
     session_lock = Lock()
@@ -349,21 +381,33 @@ def create_app():
                 sid = secrets.token_urlsafe(32)
                 sessions[sid] = {"csrf": secrets.token_urlsafe(32), "workspace": Workspace()}
         response = HTMLResponse((BASE / "templates/index.html").read_text())
-        response.set_cookie("oci_limits_session", sid, httponly=True, samesite="strict")
+        response.set_cookie(
+            "oci_limits_session",
+            sid,
+            httponly=True,
+            samesite="strict",
+            secure=os.getenv("OCI_LIMITS_COOKIE_SECURE", "false").lower() == "true",
+        )
         return response
 
     @app.get("/health")
     def health():
-        return {"status": "ok"}
+        return {"status": "ok", "version": os.getenv("OCI_LIMITS_BUILD_VERSION", "dev")}
 
     @app.get("/api/session")
     def session(request: Request):
         try:
-            names = profiles()
+            names = [] if resource_principal_enabled() else profiles()
             error = None
         except Exception:
             names, error = [], "Unable to read the OCI config file."
-        return {"csrf": request.state.session["csrf"], "profiles": names, "profile_error": error}
+        return {
+            "csrf": request.state.session["csrf"],
+            "profiles": names,
+            "profile_error": error,
+            "resource_principal": resource_principal_enabled(),
+            "version": os.getenv("OCI_LIMITS_BUILD_VERSION", "dev"),
+        }
 
     def workspace(request, connected=True):
         ws = request.state.session["workspace"]
@@ -381,6 +425,8 @@ def create_app():
             bodies = (args[1],)
         elif operation == "update_quota":
             bodies = tuple(args[1])
+        elif operation == "create_quota":
+            bodies = (args[0], args[1], *args[2])
         redaction_token = sensitive_text.set(bodies)
         event("INFO", "Operation started", operation=operation)
         try:
@@ -397,6 +443,34 @@ def create_app():
         except (QuotaConflict, RequestConflict) as exc:
             event("WARNING", safe_error(exc), operation=operation)
             raise HTTPException(409, safe_error(exc)) from None
+        except oci.exceptions.ServiceError as exc:
+            quota_permissions = {
+                "quotas": "QUOTA_INSPECT",
+                "quota": "QUOTA_READ",
+                "create_quota": "QUOTA_CREATE",
+                "update_quota": "QUOTA_UPDATE",
+                "delete_quota": "QUOTA_DELETE",
+            }
+            permission = quota_permissions.get(operation) if exc.status == 403 else None
+            if permission:
+                message = f"Missing OCI IAM permission {permission} for this quota operation."
+                event(
+                    "WARNING",
+                    message,
+                    operation=operation,
+                    http_status=exc.status,
+                    request_id=exc.request_id,
+                )
+                raise HTTPException(403, message) from None
+            event(
+                "WARNING",
+                safe_error(exc),
+                operation=operation,
+                seconds=round(monotonic() - started, 2),
+            )
+            raise HTTPException(
+                exc.status if 400 <= exc.status < 500 else 502, safe_error(exc)
+            ) from None
         except PermissionError:
             event("WARNING", "Support request is read-only for this account", operation=operation)
             raise HTTPException(
@@ -466,12 +540,33 @@ def create_app():
         return invoke(ws.gateway.availability, row, compartment)
 
     @app.get("/api/quotas")
-    def quotas(request: Request):
-        return invoke(workspace(request).gateway.quotas)
+    def quotas(request: Request, scope: Literal["root", "all"] = "root"):
+        return invoke(workspace(request).gateway.quotas, scope == "all")
 
     @app.get("/api/quota")
     def quota(request: Request, key: str):
         return invoke(workspace(request).gateway.quota, key)
+
+    @app.post("/api/quotas")
+    def create_quota(body: QuotaCreate, request: Request):
+        ws = workspace(request)
+        with ws.write_lock:
+            workspace(request)
+            if not body.name.strip() or not body.description.strip():
+                raise HTTPException(422, "Enter a policy name and description.")
+            if not all(statement.strip() for statement in body.statements):
+                raise HTTPException(422, "Quota statements must not be blank.")
+            return write_once(
+                ws,
+                body.operation_id,
+                lambda: invoke(
+                    ws.gateway.create_quota,
+                    body.compartment_id,
+                    body.name.strip(),
+                    body.description.strip(),
+                    [statement.strip() for statement in body.statements],
+                ),
+            )
 
     @app.put("/api/quota")
     def update_quota(request: Request, key: str, body: QuotaEdit):
@@ -481,6 +576,17 @@ def create_app():
             if not all(s.strip() for s in body.statements):
                 raise HTTPException(422, "Statements must not be blank.")
             return invoke(ws.gateway.update_quota, key, body.statements, body.etag)
+
+    @app.delete("/api/quota")
+    def delete_quota(request: Request, key: str, body: QuotaDelete):
+        ws = workspace(request)
+        with ws.write_lock:
+            workspace(request)
+            return write_once(
+                ws,
+                "delete-quota:" + body.operation_id,
+                lambda: invoke(ws.gateway.delete_quota, key, body.etag),
+            )
 
     @app.get("/api/requests")
     def requests(request: Request, include_diagnostics: bool = False):

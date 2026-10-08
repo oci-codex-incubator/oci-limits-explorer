@@ -26,9 +26,20 @@ config = tomllib.loads((root / "pyproject.toml").read_text())
 if "dev" not in config.get("dependency-groups", {}):
     errors.append("Missing dev dependency group")
 manifest = (root / ".oci-project.yml").read_text()
-for entry in ["standard_version: 1", "format: fastapi-js", "deployment: local"]:
+for entry in ["standard_version: 1", "format: fastapi-js"]:
     if entry not in manifest:
         errors.append(f"Manifest requires {entry}")
+if "deployment: local" not in manifest and "deployment: container" not in manifest:
+    errors.append("Manifest requires deployment: local or deployment: container")
+if "deployment: container" in manifest:
+    container_paths = [
+        "Dockerfile",
+        ".dockerignore",
+        "run/.env.example",
+        "run/build-container.sh",
+        "run/deploy-oci-container.sh",
+    ]
+    errors.extend(f"Missing {p}" for p in container_paths if not (root / p).is_file())
 for p in required:
     file = root / p
     if file.is_file() and "__PROJECT_" in file.read_text():

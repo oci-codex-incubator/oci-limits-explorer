@@ -4,7 +4,7 @@ The [README](../README.md#tenancy-permissions) is the canonical setup and permis
 
 ## Runtime
 
-Python 3.12+, uv, a browser, and an OCI API-key profile for live access. Demo needs no OCI identity. Outbound HTTPS to subscribed-region service endpoints is required; the local HTTP listener binds to 127.0.0.1. There is no database, hosted deployment, or provisioned OCI infrastructure. See [run/README.md](../run/README.md) for environment and launcher behavior.
+Python 3.12+, uv, and a browser are needed locally. Local live access uses an OCI API-key profile. Container deployment requires OCI CLI API-key authentication, Docker, Container Instances, and a private OCIR repository. The instance uses an existing compartment, subnet, NSG, and availability domain. The subnet needs Service Gateway access to OCIR; the NSG needs ingress TCP 8000 from the Load Balancer backend network. The Load Balancer is managed separately. See [run/README.md](../run/README.md) for configuration variables and commands.
 
 ## Operations and scopes
 
@@ -14,15 +14,23 @@ Python 3.12+, uv, a browser, and an OCI API-key profile for live access. Demo ne
 | Compartment picker | Identity `list_compartments` with subtree and `ACCESSIBLE` | Tenancy subtree; `COMPARTMENT_INSPECT` for discoverable compartments. Denial is reported as partial discovery. |
 | Limit catalog | Limits `list_services`, `list_limit_definitions`, `list_limit_values` | Subscribed ready regions; grant `inspect limits` in tenancy. |
 | Resource details | Limits `get_resource_availability` | Selected compartment; `read resource-availability`. AD parameter is included for AD-scoped rows. |
-| Quota list/details | Quotas `list_quotas`, `get_quota` | Home-region endpoint, tenancy root; `QUOTA_INSPECT` / `QUOTA_READ`. Listing omits statements until detail is opened. |
-| Quota edit | Quotas `update_quota` | Tenancy-root policy; `QUOTA_UPDATE`; original ETag supplied. The UI permits updates only through 100 statements. |
+| Quota list/details | Quotas `list_quotas`, `get_quota` | Home-region endpoint. The default list queries the tenancy root; settings can query every accessible compartment. Requires `QUOTA_INSPECT` / `QUOTA_READ`; inaccessible compartments are reported as partial results. Listing omits statements until detail is opened. |
+| Quota create/edit/delete | Quotas `create_quota`, `update_quota`, `delete_quota` | Policies can be stored in a selected compartment and are managed through the home region. Requires `QUOTA_CREATE` / `QUOTA_UPDATE` / `QUOTA_DELETE`; edits and deletes send the original ETag. The UI permits updates only through 100 statements. |
 | Modern requests | Limits Increase `list_limits_increase_requests`, `get_limits_increase_request` | Tenancy root across subscribed ready regions; details use the request's region. Confirm authorization for these operations with your administrator; a minimal IAM recipe is not yet verified. |
 | Modern request create | Limits Increase `list_limits_increase_questions`, `create_limits_increase_request` | Tenancy root; questions and create calls use the selected limit's region. The request item preserves the limit's global, regional, or AD scope. |
 | Modern withdrawal | Limits Increase `cancel_limits_increase_request` | Request's region. Separate write authorization; app requires IN_PROGRESS and a matching ETag. Cancels all request items. |
 | Legacy requests | CIMS `list_incidents`, `get_incident`, `list_incident_resource_types` | Tenancy root/home region, `LIMIT` problem type, configured API-key user; applicable support registration and user-group visibility. |
 | Legacy create/comment | CIMS `create_incident`, `update_incident` | Applicable support create/edit privileges; no successful live create verification claimed. |
 
-CIMS receives user and home-region context and optional `OCI_SUPPORT_DOMAIN_ID`. That variable is process-wide. Support-account registration is not equivalent to IAM access to the separate Limits Increase API. Modern comments, quota create/delete, resource-principal authentication, and hosted access are outside current scope.
+CIMS receives user and home-region context and optional `OCI_SUPPORT_DOMAIN_ID`. That variable is process-wide. Support-account registration is not equivalent to IAM access to the separate Limits Increase API. Quota deletion remains outside scope.
+
+## Resource Principal and deployment permissions
+
+Create a dynamic group whose matching rule selects only the intended Container Instance, for example by its resource OCID or by `resource.type='computecontainerinstance'` and a narrowly scoped compartment. Grant that dynamic group only the read operations the app needs: inspect limits in the tenancy, inspect/read compartments and tenancy metadata, read quota policies where required, and read/list modern limit-increase requests in subscribed regions. CIMS incidents remain available only with a local API-key user profile because the integration requires that user identity; Resource Principal mode does not show CIMS incidents. The app exposes quota updates and real increase-request creation and withdrawal; grant those write permissions only when operators are expected to use those controls. Validate exact service permissions with an administrator before granting them.
+
+In OCI, create a dynamic group with a rule such as `ALL {resource.type='computecontainerinstance', resource.compartment.id='<container-instance-compartment-ocid>'}`. Add policies scoped to only that group and the resources it must read. Starting statements are `Allow dynamic-group <dynamic-group-name> to inspect limits in tenancy` and `Allow dynamic-group <dynamic-group-name> to read repos in compartment <registry-compartment-name>`. The latter lets the Container Instance pull its private image without injecting a registry password. Add quota, identity, modern request, and optional write statements only as needed by the app controls you plan to use. See Oracle's [Container Instances IAM policy reference](https://docs.oracle.com/en-us/iaas/Content/container-instances/permissions/policy-reference.htm), [service limits permissions](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm), and [Python SDK Resource Principal signer reference](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/signing.html).
+
+The deployment operator uses local OCI CLI API-key authentication, selected by `OCI_CLI_PROFILE` if needed, and needs permission to manage the OCIR repository and create/read Container Instances and use the existing subnet and NSG. Docker uses the operator's local credential helper for registry push. The running app uses Resource Principal; no registry token is passed to the Container Instance. `OCI_REDEPLOY=true` explicitly deletes and recreates the named instance after checking its current private IP and subnet; OCI does not reserve that IP during replacement.
 
 ## Source references
 

@@ -1,6 +1,6 @@
 # Architecture
 
-`oci-limits` is a first-pass, local Python application with a browser UI. One FastAPI process serves the static interface and API on loopback. There is no database, hosted service, container image, or persistent resource cache.
+`oci-limits` is a first-pass Python application with a browser UI. One FastAPI process serves the static interface and API. Local execution binds to loopback; container execution listens on port 8000 in a private OCI Container Instance.
 
 ```text
 Browser UI (static JavaScript/CSS)
@@ -9,7 +9,7 @@ Browser UI (static JavaScript/CSS)
 FastAPI app ── per-session workspace and in-memory state
           │
           ▼
-OCI gateway ── local API-key profile ── OCI service APIs
+OCI gateway ── local API-key profile or Resource Principal ── OCI service APIs
     ├── Identity: subscriptions and compartments
     ├── Limits: catalogs, values, and availability
     ├── Quotas: tenancy-root policies
@@ -19,16 +19,16 @@ OCI gateway ── local API-key profile ── OCI service APIs
 
 ## Boundaries and data flow
 
-- Python reads the selected profile from the local OCI config and signs OCI calls. Credentials and private keys never enter browser responses. Only API-key profiles are supported.
+- Python reads the selected local profile or obtains an OCI Resource Principal signer at runtime. Credentials and private keys never enter browser responses or the container image. The container UI displays its connected tenancy and hides the local profile selector.
 - A browser session owns an in-memory workspace, selected profile, scan generation, and uncertain-write ledger. Restarting the process clears these. The app is single-user and does not isolate users of the same operating-system account.
 - Limit discovery uses subscribed ready regions. It loads service catalogs before selected definitions and values; scans default to the home region and can include all ready regions. Up to eight workers share regional service jobs. Usage/availability loads on demand.
-- Quota policies are read at the tenancy root through the home-region endpoint. Edits preserve statement order and use the original ETag.
+- Quota policies are read and created at the tenancy root through the home-region endpoint. Statements can govern the tenancy or child compartments. Edits preserve statement order and use the original ETag. The UI provides general syntax explanations and a Compute-family statement builder, while OCI performs authoritative policy validation.
 - Modern Limits Increase requests are separate from CIMS incidents. Modern requests list across ready regions; create, detail, and withdrawal use the selected limit or request's region. Creation loads OCI questions, carries the limit scope, and uses an idempotency token. Whole-request withdrawal checks current state and ETag. Modern comments are not implemented.
 - CIMS support operations use the home region and the configured OCI user; support-account permissions are separate from OCI IAM permissions.
 - Logs and scan state remain in bounded process memory. API traces omit credentials and request bodies and hash selected identifiers.
 
 ## Security boundary
 
-The server binds to loopback and uses session cookies, origin/host checks, CSRF protection, fetch-metadata checks, CSP, and escaped browser content. OCI-provided text is untrusted. The app is a first-pass non-production tool: do not expose it through a proxy, tunnel, or hosted deployment. Hardening and containerizing are tracked in [TODO.md](TODO.md).
+The local server binds to loopback. The container listens on port 8000 and uses host/origin checks, CSRF protection, fetch-metadata checks, CSP, Secure cookies, and escaped browser content. OCI-provided text is untrusted. Browser sessions are in-memory and are not user authentication. Keep the separately managed Load Balancer private and restrict it to authorized operators. The container uses an existing subnet and NSG; its ingress rule should allow TCP 8000 only from the Load Balancer backend network.
 
 See [docs/requirements.md](docs/requirements.md) for API scopes, [docs/verification.md](docs/verification.md) for verified behavior, and [TODO.md](TODO.md) for remaining work.

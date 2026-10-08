@@ -1,4 +1,9 @@
+# Local environment settings and secrets. Keep checked-in examples versioned.
 .env
+.env.*
+*.env
+!**/.env.example
+.envrc
 .venv/
 .pytest_cache/
 .ruff_cache/
@@ -10,9 +15,12 @@ build/
 oci_config/
 *.pem
 *.key
+*.p12
+*.pfx
+id_rsa
+id_ed25519
 __pycache__/
 *.py[cod]
-run/.env
 .oci/
 *.log
 

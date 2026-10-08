@@ -4,11 +4,36 @@ const esc = (v) => String(v ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&
 const displayStatus = s => s==='CANCELED'?'WITHDRAWN':s;
 const fmt = v => v == null ? '—' : Number(v).toLocaleString();
 let csrf='', context='', view='explorer', state={rows:[],regions:[],completed:[],compartments:[]}, page=0, timer, drawerEpoch=0;
+let resourcePrincipal=false;
 let tickets=[], policies=[], listErrors=[], listLoading=false, listError='', listEpoch=0, listPending=false;
 let pollEpoch=0, scanChanging=false;
 let servicesPrompted='', logsTimer, logsEpoch=0, logCursor=0, logGeneration=null, logEntries=[];
 const PAGE_SIZE=12;
 const QUOTA_EDITOR_MAX_STATEMENTS=100;
+const COMPUTE_QUOTA_NAMES={
+  'compute-core':[
+    'standard1-core-count','standard-b1-core-count','standard2-core-count','standard3-core-count',
+    'standard-e2-micro-core-count','standard-e2-core-count','standard-e3-core-ad-count',
+    'standard-e4-core-count','standard-e5-core-ad-count','standard-a1-core-count',
+    'standard-a2-core-count','standard-a4-core-count','dense-io1-core-count','dense-io2-core-count',
+    'dense-io-e4-core-count','dense-io-e5-core-count','gpu2-count','gpu3-count','gpu4-count',
+    'gpu-a10-count','gpu-a100-v2-count','gpu-mi300x-count','gpu-h200-count','gpu-b200-count',
+    'hpc2-core-count','optimized3-core-count','dvh-standard2-core-count',
+    'dvh-standard-e2-core-count','dvh-standard-e3-core-count','dvh-standard-e4-core-count',
+    'dvh-standard-e5-core-count','dvh-dense-io2-core-count'
+  ],
+  'compute-memory':[
+    'standard3-memory-count','standard-e3-memory-count','standard-e4-memory-count',
+    'standard-e5-memory-count','standard-a1-memory-count','standard-a2-memory-count',
+    'standard-a4-memory-count','dense-io-e4-memory-count','dense-io-e5-memory-count',
+    'optimized3-memory-count'
+  ],
+  compute:['custom-image-count','compute-cluster-count'],
+  'compute-management':['cluster-network-count','config-count','pool-count'],
+  'auto-scaling':['config-count']
+};
+const QUOTA_SYNTAX_URL='https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/quota_policy_syntax.htm';
+const COMPUTE_QUOTAS_URL='https://docs.oracle.com/en-us/iaas/Content/Quotas/Concepts/resourcequotas_topic-Compute_Quotas.htm';
 async function api(path, options={}) {
   const expected=context;
   const response=await fetch(`/api/${path}`, {...options, headers:{'Content-Type':'application/json','X-CSRF-Token':csrf,'X-Context':context,...options.headers}});
@@ -36,7 +61,7 @@ function updateRequestRegions() {
 async function connect() {
   pollEpoch++; clearTimeout(timer); closeDrawer(); context=''; listEpoch++; tickets=[]; policies=[]; listError=''; listLoading=false; listPending=view!=='explorer'; notice(); page=0;
   $('#connect').disabled=true;$('#request-scope').textContent='';
-  const profile=$('#profile').value, demo=profile==='__demo__';
+  const profile=resourcePrincipal?'':$('#profile').value, demo=!resourcePrincipal&&profile==='__demo__';
   const preference=loadServicePreference(profile); servicesPrompted='';
   state={rows:[],regions:[],completed:[],compartments:[],status:'connecting',mode:demo?'demo':'live'};
   render();
@@ -66,8 +91,10 @@ function searchMatch(text) {
 }
 function render() {
   const demo=state.mode==='demo';
-  $('#demo-banner').hidden=!demo; $('#mode-badge').textContent=demo?'Demo mode':state.profile?`OCI · ${state.profile}`:'Not connected';
+  $('#demo-banner').hidden=!demo; $('#mode-badge').textContent=demo?'Demo mode':state.profile?(resourcePrincipal?'Resource principal':'OCI profile'):'Not connected';
   $('#mode-badge').className=`badge ${demo?'demo':'live'}`;
+  $('#tenant-display').hidden=!resourcePrincipal;
+  $('#tenant-display').textContent=state.tenancy_name?`Tenancy · ${state.tenancy_name}`:'Tenancy · connecting';
   $('#stat-limits').textContent=fmt(state.rows.length);
   $('#stat-services').textContent=fmt(new Set(state.rows.map(r=>r.service)).size);
   $('#stat-regions').textContent=`${state.completed?.length||0} / ${state.regions?.length||0}`;
@@ -83,6 +110,9 @@ function render() {
   $('#configure-services').disabled=scanChanging || !state.services?.length;
   $('#refresh').disabled=scanChanging;
   $('#quota-docs').hidden=view!=='quotas';
+  $('#new-quota').hidden=view!=='quotas';
+  $('#configure-services').hidden=view!=='explorer';
+  $('#cancel-scan').hidden=view!=='explorer'||state.status!=='loading';
   $('#request-scope').hidden=view!=='requests';
   $('#cancel-scan').hidden=state.status!=='loading';
   const totalServices=state.services?.length||0;
@@ -104,7 +134,7 @@ function renderExplorer() {
 function setView(next) {
   closeDrawer(); view=next; page=0; $('#search').value=''; listErrors=[];
   document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n.dataset.view===view));
-  const labels={explorer:['Limits explorer',''],requests:['Increase requests',''],quotas:['Quota policies','']};
+  const labels={explorer:['Limits explorer',''],requests:['Increase requests',''],quotas:['Quota policies','Create a policy or open one to review its statements, meaning, and scope.']};
   $('#title').textContent=$('#breadcrumb').textContent=labels[view][0]; $('#subtitle').textContent=labels[view][1];
   $('#search').placeholder=view==='explorer'?'Search resources, services, or limit names…':view==='requests'?'Search request number, title, or status…':'Search policy names and compartments…';
   listPending=false; render(); if(view!=='explorer') loadList();
@@ -116,7 +146,7 @@ async function loadList() {
   const epoch=++listEpoch, requestedView=view; listLoading=true; listError=''; render();
   try {
     if(view==='requests') { const data=await api('requests?include_diagnostics=true'); if(epoch===listEpoch){tickets=data.items;listErrors=data.errors;if(data.all_sources_failed)listError=data.errors.join(' · ');$('#request-scope').textContent=data.scope;} }
-    else if(view==='quotas') { const data=await api('quotas'); if(epoch===listEpoch){policies=data.items;listErrors=data.errors;} }
+    else if(view==='quotas') { const scope=loadQuotaScope(state.mode==='demo'?'__demo__':state.profile); const data=await api(`quotas?scope=${scope}`); if(epoch===listEpoch){policies=data.items;listErrors=data.errors;} }
   }catch(e){ if(epoch===listEpoch) listError=e.message; }
   finally{if(epoch===listEpoch){listLoading=false;if(view===requestedView)render();}}
 }
@@ -126,8 +156,9 @@ function renderList() {
   const selectedRegion=view==='requests'?$('#request-region').value:'';
   const list=(view==='requests'?tickets:policies).filter(x=>(!selectedRegion||x.request_region===selectedRegion||(x.resources||[]).some(r=>r.region===selectedRegion))&&searchMatch(view==='requests'?JSON.stringify(x):`${x.name||''} ${x.description||''} ${x.container_name||''}`));
   $('#result-count').textContent=`${list.length} ${view==='requests'?'limit increase requests':'quota policies'}`;
-  if(!list.length){$('#content').innerHTML=empty(view==='requests'?(tickets.length?(selectedRegion?`No increase requests in ${selectedRegion}`:'No matching increase requests'):'OCI returned no visible limit requests'):'No matching quota policies',view==='requests'?'Use All regions or choose another region. Request visibility also depends on OCI permissions.':'Connect a profile or adjust your search to see accessible policies.');return;}
-  $('#content').innerHTML=list.map(x=>view==='requests'?`<article class="request-card"><div><div class="request-meta">${x.number?`<span class="code-name">${esc(x.number)}</span>`:''}<span class="source-label">${esc(x.source||'Demo')}</span><span class="request-region">${esc(x.request_region||x.resources?.find(r=>r.region)?.region||'Region unavailable')}</span><span class="pill ${['CLOSED','SUCCEEDED','CANCELED'].includes(x.status)?'closed':''}">${esc(displayStatus(x.status))}</span></div><h3><button class="resource-button" data-request="${esc(x.id)}">${esc(x.title)}</button></h3><p>${esc(x.description.slice(0,130))}${x.description.length>130?'…':''}</p></div><button class="row-action" data-request="${esc(x.id)}">View request →</button></article>`:`<article class="request-card"><div><span class="pill">${esc(x.container_name||'Quota policy')}</span><h3><button class="resource-button" data-quota="${esc(x.id)}">${esc(x.name)}</button></h3><p>${esc(x.description||'View policy statements and edit allocation rules.')}</p></div><button class="row-action" data-quota="${esc(x.id)}">Review policy →</button></article>`).join('');
+  const warning=listErrors.length?`<div class="callout warning" role="status">${listErrors.map(esc).join('<br>')}<br>Some results may be unavailable. <button type="button" class="text-button show-logs">View application logs →</button></div>`:'';
+  if(!list.length){$('#content').innerHTML=warning+empty(view==='requests'?(tickets.length?(selectedRegion?`No increase requests in ${selectedRegion}`:'No matching increase requests'):'OCI returned no visible limit requests'):'No matching quota policies',view==='requests'?'Use All regions or choose another region. Request visibility also depends on OCI permissions.':'Connect a profile or adjust your search to see accessible policies.');return;}
+  $('#content').innerHTML=warning+list.map(x=>view==='requests'?`<article class="request-card"><div><div class="request-meta">${x.number?`<span class="code-name">${esc(x.number)}</span>`:''}<span class="source-label">${esc(x.source||'Demo')}</span><span class="request-region">${esc(x.request_region||x.resources?.find(r=>r.region)?.region||'Region unavailable')}</span><span class="pill ${['CLOSED','SUCCEEDED','CANCELED'].includes(x.status)?'closed':''}">${esc(displayStatus(x.status))}</span></div><h3><button class="resource-button" data-request="${esc(x.id)}">${esc(x.title)}</button></h3><p>${esc(x.description.slice(0,130))}${x.description.length>130?'…':''}</p></div><button class="row-action" data-request="${esc(x.id)}">View request →</button></article>`:`<article class="request-card"><div><span class="pill">${esc(x.container_name||'Quota policy')}</span><h3><button class="resource-button" data-quota="${esc(x.id)}">${esc(x.name)}</button></h3><p>${esc(x.description||'View policy statements and edit allocation rules.')}</p></div><button class="row-action" data-quota="${esc(x.id)}">Review policy →</button></article>`).join('');
 }
 function openDrawer(kicker, html) {
   drawerEpoch++; $('#drawer-kicker').textContent=kicker; $('#drawer-body').innerHTML=html;
@@ -202,12 +233,111 @@ async function showRequest(id) {
     };}
   }catch(e){if(epoch===drawerEpoch)$('#drawer-body').innerHTML='<h2 id="drawer-title">Could not load request</h2>'+errorMarkup(e);}
 }
+function quotaWorkbenchHTML(textareaId) {
+  const families=Object.keys(COMPUTE_QUOTA_NAMES);
+  return `<details class="quota-workbench" open><summary>Build a statement and understand its meaning</summary>
+    <div class="callout">Basic form: <code>set FAMILY quota NAME to VALUE in compartment NAME</code>. <code>set</code> caps a resource, <code>unset</code> restores the service limit, and <code>zero</code> denies access. Later statements in one policy can supersede earlier ones; among policies, the most restrictive rule applies. Usage in child compartments counts toward parent quotas. <a href="${QUOTA_SYNTAX_URL}" target="_blank" rel="noopener noreferrer">Full syntax reference ↗</a></div>
+    <div class="quota-builder">
+      <label class="field"><span>Action</span><select id="quota-action"><option value="set">set · cap the maximum</option><option value="unset">unset · return to service limit</option><option value="zero">zero · deny access</option></select></label>
+      <label class="field"><span>Service family</span><input id="quota-family" list="quota-family-options" value="compute-core" autocomplete="off"><datalist id="quota-family-options">${families.map(f=>`<option value="${esc(f)}">`).join('')}</datalist></label>
+      <label class="field"><span>Quota name</span><input id="quota-resource" list="quota-resource-options" placeholder="e.g. standard-a1-core-count" autocomplete="off"><datalist id="quota-resource-options"></datalist><small>Use a name from the service reference or a wildcard pattern between slashes, such as <code>/standard*/</code>.</small></label>
+      <label class="field" id="quota-value-field"><span>Maximum value</span><input id="quota-value" type="number" min="0" step="any" value="24"></label>
+      <label class="field"><span>Target</span><select id="quota-target-type"><option value="compartment">Compartment</option><option value="tenancy">Tenancy</option></select><input id="quota-target" placeholder="Compartment path, e.g. Production" autocomplete="off"><small>For nested compartments, enter the path like Parent:Child. This is different from the policy's home compartment.</small></label>
+      <label class="field"><span>Optional scope condition</span><select id="quota-condition"><option value="">No condition</option><option value="region">Only a region</option><option value="ad">Only an availability domain</option></select><input id="quota-condition-value" placeholder="e.g. us-ashburn-1" autocomplete="off" hidden></label>
+    </div>
+    <div id="quota-builder-preview" class="quota-builder-preview" aria-live="polite">Complete the fields to preview a statement.</div>
+    <button type="button" id="append-quota-statement" class="button secondary">Add statement to policy</button>
+    <p class="quota-reference"><a href="${COMPUTE_QUOTAS_URL}" target="_blank" rel="noopener noreferrer">Compute quota names and meanings ↗</a> The catalog suggests Compute families; use OCI documentation for other services.</p>
+    </details><section class="quota-explainer"><h3>What these statements mean</h3><div id="quota-explanations" aria-live="polite"></div></section>`;
+}
+function quotaFamilyInfo(family,name) {
+  if(family==='compute-core') {
+    if(name==='standard-a1-core-count') return 'Maximum OCPUs for VM.Standard.A1 and BM.Standard.A1 shapes and CI.Standard.A1.Flex container instances. This quota is shared by Compute and Container Instances.';
+    if(name==='standard-e4-core-count') return 'Maximum OCPUs for VM.Standard.E4 and BM.Standard.E4 shapes and CI.Standard.E4.Flex container instances. Shared by Compute and Container Instances.';
+    if(name==='standard-e5-core-ad-count') return 'Maximum OCPUs for E5 Compute and CI.Standard.E5.Flex container instances in the availability domain.';
+    if(name.startsWith('gpu-')||/^gpu[234]-/.test(name)) return 'Maximum GPU count for the GPU shape family named by this quota. Check OCI documentation for the supported shape and regions.';
+    if(/core-count/.test(name)) return 'Maximum OCPU count for the Compute shape series named by this quota.';
+    if(name.endsWith('-count')) return 'Maximum resource count for the Compute family named by this quota.';
+  }
+  if(family==='compute-memory'&&name.endsWith('-memory-count')) {
+    if(name==='standard-a1-memory-count') return 'Maximum memory in GB for A1 Compute shapes and CI.Standard.A1.Flex container instances. This quota is shared by Compute and Container Instances.';
+    if(name==='standard-e4-memory-count'||name==='standard-e5-memory-count') return 'Maximum memory in GB for this Compute shape series and its matching Flex Container Instance shape family.';
+    return 'Maximum memory in GB for the Compute shape series named by this quota.';
+  }
+  if(family==='compute'&&name==='custom-image-count') return 'Maximum number of custom images in a region.';
+  if(family==='compute'&&name==='compute-cluster-count') return 'Maximum number of Compute clusters in an availability domain.';
+  if(family==='compute'&&/^(vm|bm)-.*-count$/.test(name)) return 'Legacy shape-based Compute quota. Oracle marks shape-based quotas as deprecated; prefer core and memory quotas for supported shapes.';
+  return '';
+}
+function quotaStatementMeaning(statement) {
+  const m=statement.match(/^\s*(set|unset|zero)\s+([\w-]+)\s+quotas?\s+(\S+?)(?:\s+to\s+(\d+(?:\.\d+)?))?\s+in\s+(tenancy|compartment\s+.+?)(?:\s+where\s+request\.(region|ad)\s*=\s*'([^']+)')?\s*$/i);
+  if(!m) return 'I can’t parse this line using the documented basic form. OCI will validate the complete policy when you save it; compare it with the syntax reference.';
+  const [,rawAction,family,name,value,target,condition,scopeValue]=m, action=rawAction.toLowerCase();
+  if((action==='set'&&!value)||(action!=='set'&&value)) return 'This line is missing a required value or includes a value for an action that does not use one. Check the syntax reference.';
+  const actionMeaning={set:`caps ${name} at ${value??'the stated value'}`,unset:`removes this override and returns ${name} to the service limit`,zero:`denies access to ${name}`}[action];
+  const targetMeaning=target==='tenancy'?'the tenancy':target.replace(/^compartment\s+/i,'compartment ');
+  const familyMeaning=quotaFamilyInfo(family,name);
+  const scope=condition==='ad'?`only for availability domain ${scopeValue}`:condition==='region'?`only for region ${scopeValue}`:(family==='compute-core'||family==='compute-memory')?'for each availability domain':family==='compute'&&name==='custom-image-count'?'for each region':'';
+  let detail=`This ${family} rule ${actionMeaning} in ${targetMeaning}${scope?` (${scope})`:''}.`;
+  if(familyMeaning) detail+=` ${familyMeaning}`;
+  else detail+=' The family and quota name identify the service resource; use the service quota reference to confirm its units and scope.';
+  return detail;
+}
+function attachQuotaWorkbench(textareaId) {
+  const area=$(`#${textareaId}`);
+  const family=$('#quota-family'), resource=$('#quota-resource'), action=$('#quota-action');
+  const valueField=$('#quota-value-field'), targetType=$('#quota-target-type'), target=$('#quota-target');
+  const condition=$('#quota-condition'), conditionValue=$('#quota-condition-value');
+  const datalist=$('#quota-resource-options');
+  function buildStatement() {
+    const actionValue=action.value, familyValue=family.value.trim(), resourceValue=resource.value.trim();
+    const amount=$('#quota-value').value;
+    const location=targetType.value==='tenancy'?'tenancy':`compartment ${target.value.trim()}`;
+    const conditionKind=condition.value, scope=conditionValue.value.trim();
+    if(!/^[\w-]+$/.test(familyValue)||!/^\S+$/.test(resourceValue)) return '';
+    if(targetType.value==='compartment'&&(!target.value.trim()||/[\r\n]/.test(target.value))) return '';
+    if(actionValue==='set'&&!/^\d+(?:\.\d+)?$/.test(amount)) return '';
+    if(conditionKind&&(!scope||! /^[\w.-]+$/.test(scope))) return '';
+    return `${actionValue} ${familyValue} quota ${resourceValue}${actionValue==='set'?` to ${amount}`:''} in ${location}${conditionKind?` where request.${conditionKind} = '${scope}'`:''}`;
+  }
+  function render() {
+    valueField.hidden=action.value!=='set';
+    target.hidden=targetType.value==='tenancy';
+    conditionValue.hidden=!condition.value;
+    const options=COMPUTE_QUOTA_NAMES[family.value.trim()]||[];
+    datalist.innerHTML=options.map(name=>`<option value="${esc(name)}">`).join('');
+    const statement=buildStatement();
+    $('#quota-builder-preview').innerHTML=statement?`<code>${esc(statement)}</code><p>${esc(quotaStatementMeaning(statement))}</p>`:'Complete the required fields to preview a statement.';
+    const lines=area.value.split('\n').map(s=>s.trim()).filter(Boolean);
+    $('#quota-explanations').innerHTML=lines.length?`<ol>${lines.map(line=>`<li><code>${esc(line)}</code><p>${esc(quotaStatementMeaning(line))}</p></li>`).join('')}</ol>`:'<p class="muted">Add statements to see a plain-language explanation here.</p>';
+  }
+  [family,resource,action,$('#quota-value'),targetType,target,condition,conditionValue].forEach(control=>control.addEventListener('input',render));
+  [family,action,targetType,condition].forEach(control=>control.addEventListener('change',render));
+  area.addEventListener('input',render);
+  $('#append-quota-statement').onclick=()=>{
+    const statement=buildStatement();
+    if(!statement){toast('Complete the statement fields first.');return;}
+    area.value+=(area.value.trim()?`\n`:'')+statement;
+    area.dispatchEvent(new Event('input',{bubbles:true}));
+    render();
+  };
+  render();
+}
 async function showQuota(id) {
   const epoch=openDrawer('QUOTA POLICY','<h2 id="drawer-title">Loading policy…</h2>');
   try{let policy=await api(`quota?key=${encodeURIComponent(id)}`);if(epoch!==drawerEpoch)return;
     const statementCount=(policy.statements||[]).length, editable=statementCount<=QUOTA_EDITOR_MAX_STATEMENTS;
-    $('#drawer-body').innerHTML=`<h2 id="drawer-title">${esc(policy.name)}</h2><p>${esc(policy.description)}</p>${editable?`<div class="callout">Edit the policy statements below. You’ll review the change before it is applied.${state.mode==='demo'?' Demo changes stay in this workspace.':''}</div><form id="quota-form"><label class="field"><span>Quota statements · one per line</span><textarea id="statements" class="policy-editor" required>${esc((policy.statements||[]).join('\n'))}</textarea><small>Statement order matters. Keep unrelated rules intact.</small></label><div id="quota-preview"></div><div id="quota-error"></div><button class="button" id="save-quota" ${!policy.etag?'disabled':''}>Review changes</button></form>`:`<div class="callout warning">This policy has ${fmt(statementCount)} statements. Editing is disabled because this UI supports updates of up to ${QUOTA_EDITOR_MAX_STATEMENTS} statements. Use OCI Console or automation for larger policies.</div><h3>Quota statements · view only</h3><pre class="pre">${esc((policy.statements||[]).join('\n'))}</pre>`}`;
+    $('#drawer-body').innerHTML=`<h2 id="drawer-title">${esc(policy.name)}</h2><p>${esc(policy.description)}</p><p class="muted">Stored in ${esc(policy.container_name||'the selected compartment')} · managed in the home region</p><div class="callout">Editing requires OCI IAM permission <code>QUOTA_UPDATE</code>; deletion requires <code>QUOTA_DELETE</code>. If OCI denies an action, the reason will appear here and in Application logs.${state.mode==='demo'?' Demo changes stay in this workspace.':''}</div><div class="quota-delete-area"><button class="button danger" id="delete-quota" ${!policy.etag?'disabled':''}>Delete policy…</button><div id="delete-quota-confirm" hidden><p>Delete <strong>${esc(policy.name)}</strong>? This removes the policy and its statements.</p><div id="delete-quota-error"></div><button class="button danger" id="confirm-delete-quota">Confirm deletion</button><button class="button secondary" id="cancel-delete-quota">Cancel</button></div></div>${editable?`${quotaWorkbenchHTML('statements')}<form id="quota-form"><label class="field"><span>Quota statements · one per line</span><textarea id="statements" class="policy-editor" required>${esc((policy.statements||[]).join('\n'))}</textarea><small>Statement order matters. Keep unrelated rules intact; OCI applies policy statements in order.</small></label><div id="quota-preview"></div><div id="quota-error"></div><button class="button" id="save-quota" ${!policy.etag?'disabled':''}>Review changes</button></form>`:`<div class="callout warning">This policy has ${fmt(statementCount)} statements. Editing is disabled because this UI supports updates of up to ${QUOTA_EDITOR_MAX_STATEMENTS} statements. Use OCI Console or automation for larger policies.</div><h3>Quota statements · view only</h3><pre class="pre">${esc((policy.statements||[]).join('\n'))}</pre>`}`;
+    let deleteOperationId=null;
+    $('#delete-quota').onclick=()=>{$('#delete-quota-confirm').hidden=false;$('#delete-quota').hidden=true;};
+    $('#cancel-delete-quota').onclick=()=>{$('#delete-quota-confirm').hidden=true;$('#delete-quota').hidden=false;};
+    $('#confirm-delete-quota').onclick=async()=>{
+      const button=$('#confirm-delete-quota');button.disabled=true;
+      try{deleteOperationId??=crypto.randomUUID();await api(`quota?key=${encodeURIComponent(id)}`,{method:'DELETE',body:JSON.stringify({etag:policy.etag,operation_id:deleteOperationId})});if(epoch!==drawerEpoch)return;toast('Quota policy deleted.');closeDrawer();loadList();}
+      catch(error){if(epoch!==drawerEpoch)return;$('#delete-quota-error').innerHTML=errorMarkup(error);button.disabled=false;}
+    };
     if(!editable)return;
+    attachQuotaWorkbench('statements');
     let reviewed=null;
     $('#statements').oninput=()=>{reviewed=null;$('#quota-preview').innerHTML='';$('#save-quota').textContent='Review changes';};
     $('#quota-form').onsubmit=async e=>{
@@ -220,13 +350,35 @@ async function showQuota(id) {
     };
   }catch(e){if(epoch===drawerEpoch)$('#drawer-body').innerHTML='<h2 id="drawer-title">Could not load policy</h2>'+errorMarkup(e);}
 }
+function createQuotaPolicy() {
+  const compartments=state.compartments||[], initialCompartment=compartments[0]?.id||'';
+  const epoch=openDrawer('CREATE QUOTA POLICY',`<h2 id="drawer-title">Create quota policy</h2><p>Choose where the policy is stored. Quota policies are managed in the home region; their statements separately choose which resources they govern.</p><form id="create-quota-form"><label class="field"><span>Policy compartment</span><select id="new-quota-compartment" required>${optionList(compartments,initialCompartment,'Choose a compartment')}</select><small>OCI checks your <code>QUOTA_CREATE</code> permission in the selected compartment.</small></label><label class="field"><span>Policy name</span><input id="new-quota-name" required maxlength="255" autocomplete="off"></label><label class="field"><span>Description</span><textarea id="new-quota-description" required maxlength="1000"></textarea></label>${quotaWorkbenchHTML('new-statements')}<label class="field"><span>Policy statements · one per line</span><textarea id="new-statements" class="policy-editor" required></textarea></label><div id="create-quota-preview"></div><div id="create-quota-error"></div><button class="button" id="create-quota-submit">Review policy</button></form>`);
+  attachQuotaWorkbench('new-statements');
+  let reviewed=null;
+  const form=$('#create-quota-form'), button=$('#create-quota-submit');
+  const resetReview=()=>{reviewed=null;$('#create-quota-preview').innerHTML='';button.textContent='Review policy';};
+  form.addEventListener('input',resetReview);
+  form.addEventListener('change',resetReview);
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const statements=$('#new-statements').value.split('\n').map(s=>s.trim()).filter(Boolean);
+    if(!statements.length){$('#create-quota-error').innerHTML='<div class="error" role="alert">Add at least one quota statement.</div>';return;}
+    const payload={compartment_id:$('#new-quota-compartment').value,name:$('#new-quota-name').value.trim(),description:$('#new-quota-description').value.trim(),statements};
+    if(!payload.compartment_id||!payload.name||!payload.description){$('#create-quota-error').innerHTML='<div class="error" role="alert">Choose a compartment and enter a policy name and description.</div>';return;}
+    if(!reviewed){reviewed={...payload,operation_id:crypto.randomUUID()};const compartment=compartments.find(item=>item.id===payload.compartment_id);$('#create-quota-preview').innerHTML=`<div class="quota-review"><h3>Review new policy</h3><p><strong>${esc(payload.name)}</strong> · ${esc(compartment?.name||'Selected compartment')}, home region</p><p>${esc(payload.description)}</p><h4>Statements</h4><pre class="pre">${esc(statements.join('\n'))}</pre><p>OCI evaluates statements in order. Service limits still cap the effective allowance.</p></div>`;button.textContent='Create quota policy';return;}
+    button.disabled=true;
+    try{await api('quotas',{method:'POST',body:JSON.stringify(reviewed)});if(epoch!==drawerEpoch)return;toast('Quota policy created. OCI will apply its statements to matching requests.');closeDrawer();loadList();}
+    catch(error){if(epoch!==drawerEpoch)return;$('#create-quota-error').innerHTML=errorMarkup(error);button.disabled=false;}
+  };
+}
 $('#connect').onclick=connect;
 $('#refresh').onclick=()=>view==='explorer'?refreshScan():loadList();
 $('#configure-services').onclick=configureServices;
 $('#cancel-scan').onclick=async()=>{pollEpoch++;clearTimeout(timer);try{await api('scan/cancel',{method:'POST'});await poll();}catch(e){notice(e.message);}};
-$('#start-demo').onclick=()=>{$('#profile').value='__demo__';connect();};
+$('#start-demo').onclick=()=>{if(resourcePrincipal)return;$('#profile').value='__demo__';connect();};
 $('#choose-profile').onclick=()=>{$('#profile').focus();toast('Select an OCI profile above, then Connect. Profiles come from your local OCI config.');};
 $('#close-drawer').onclick=closeDrawer;
+$('#new-quota').onclick=createQuotaPolicy;
 $('#drawer').addEventListener('cancel',()=>drawerEpoch++);
 $('#search').oninput=()=>{page=0;render();};
 for(const id of ['region','service','eligibility']) $('#'+id).onchange=()=>{page=0;render();};
@@ -234,10 +386,12 @@ $('#request-region').onchange=()=>{page=0;render();};
 document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>setView(n.dataset.view));
 $('#content').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.detail)detail(b.dataset.detail);if(b.dataset.increase)increase(b.dataset.increase);if(b.dataset.request)showRequest(b.dataset.request);if(b.dataset.quota)showQuota(b.dataset.quota);};
 document.addEventListener('keydown',e=>{if(e.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!$('#drawer').open){e.preventDefault();$('#search').focus();}});
-(async()=>{try{const data=await api('session');csrf=data.csrf;$('#profile').innerHTML='<option value="__demo__">Demo workspace</option>'+data.profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');if(data.profile_error)notice(data.profile_error); const existing=await api('state'); if(existing.context){context=existing.context;state=existing;$('#profile').value=state.mode==='demo'?'__demo__':state.profile;await poll();}else{$('#profile').value='__demo__';await connect();}}catch(e){notice(e.message);}})();
+(async()=>{try{const data=await api('session');csrf=data.csrf;resourcePrincipal=data.resource_principal;$('#app-version').textContent=data.version||'dev';$('#workspace-label').textContent=resourcePrincipal?'Container workspace':'Local workspace';$('#profile').hidden=resourcePrincipal;$('#connect').hidden=resourcePrincipal;$('#profile').innerHTML='<option value="__demo__">Demo workspace</option>'+data.profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');if(data.profile_error)notice(data.profile_error); const existing=await api('state'); if(existing.context){context=existing.context;state=existing;$('#profile').value=state.mode==='demo'?'__demo__':state.profile;await poll();}else{if(!resourcePrincipal)$('#profile').value='__demo__';await connect();}}catch(e){notice(e.message);}})();
 
 function preferenceKey(profile) {return `oci-limits.services.v1.${profile}`;}
 function regionPreferenceKey(profile) {return `oci-limits.all-regions.v1.${profile}`;}
+function quotaScopePreferenceKey(profile) {return `oci-limits.quota-scope.v1.${profile}`;}
+function loadQuotaScope(profile) {try{return localStorage.getItem(quotaScopePreferenceKey(profile))==='all'?'all':'root';}catch{return 'root';}}
 function loadRegionPreference(profile) {
   try{return JSON.parse(localStorage.getItem(regionPreferenceKey(profile))||'false')===true;}catch{return false;}
 }
@@ -271,7 +425,9 @@ async function refreshScan() {
 function configureServices() {
   if(!state.services?.length){notice('Connect a profile to discover its service catalog first.');return;}
   const all=state.services, selected=new Set(state.selected_services??all.map(s=>s.id));
-  const epoch=openDrawer('LOADING PREFERENCES',`<h2 id="drawer-title">Services and regions to load</h2><p>Skip services you don’t use before their limit data is fetched. Your choices are remembered for <strong>${esc(state.profile)}</strong> in this browser.</p><label class="field"><span>Region coverage</span><label class="service-choice"><input id="scan-all-regions" type="checkbox" ${state.scan_all_regions?'checked':''}><span>Scan all subscribed regions<small>By default, scans only the tenancy home region. Enable this to load limits in other subscribed regions.</small></span></label></label><div class="service-presets"><button class="row-action" id="select-all-services">Select all</button><button class="row-action" id="select-no-services">Select none</button><button class="row-action" id="select-common-services">Common infrastructure</button></div><label class="field"><span>Find services</span><input id="service-search" type="search" placeholder="Search service name or group…"></label><div id="service-selection-count"></div><div id="service-groups"></div><div id="service-error"></div><div class="service-apply"><button class="button" id="apply-services">Load selected services</button><p>Groups are organizational shortcuts. Unselected services are skipped in every selected region. Existing requests and quota policies stay accessible.</p></div>`);
+  const profile=state.mode==='demo'?'__demo__':state.profile, quotaScope=loadQuotaScope(profile);
+  const compartmentCount=(state.compartments||[]).length;
+  const epoch=openDrawer('LOADING PREFERENCES',`<h2 id="drawer-title">Services and regions to load</h2><p>Skip services you don’t use before their limit data is fetched. Your choices are remembered for <strong>${esc(state.profile)}</strong> in this browser.</p><label class="field"><span>Region coverage</span><label class="service-choice"><input id="scan-all-regions" type="checkbox" ${state.scan_all_regions?'checked':''}><span>Scan all subscribed regions<small>By default, scans only the tenancy home region. Enable this to load limits in other subscribed regions.</small></span></label></label><label class="field"><span>Quota policies by compartment</span><select id="quota-compartment-scope"><option value="root" ${quotaScope==='root'?'selected':''}>Tenancy root only</option><option value="all" ${quotaScope==='all'?'selected':''}>All accessible compartments (${compartmentCount})</option></select><small>All compartments makes a separate home-region query for each accessible compartment and can take time in large tenancies. Choices are remembered per profile.</small></label><div class="service-presets"><button class="row-action" id="select-all-services">Select all</button><button class="row-action" id="select-no-services">Select none</button><button class="row-action" id="select-common-services">Common infrastructure</button></div><label class="field"><span>Find services</span><input id="service-search" type="search" placeholder="Search service name or group…"></label><div id="service-selection-count"></div><div id="service-groups"></div><div id="service-error"></div><div class="service-apply"><button class="button" id="apply-services">Load selected services</button><p>Groups are organizational shortcuts. Unselected services are skipped in every selected region. Quota policies load when you open that view.</p></div>`);
   function redraw(){
     const query=$('#service-search').value.toLowerCase().trim();
     const visible=all.filter(s=>`${s.id} ${s.name} ${s.group}`.toLowerCase().includes(query));
@@ -294,9 +450,10 @@ function configureServices() {
   $('#select-no-services').onclick=()=>{selected.clear();redraw();};
   $('#select-common-services').onclick=()=>{selected.clear();all.filter(s=>s.common).forEach(s=>selected.add(s.id));redraw();};
   $('#apply-services').onclick=async()=>{
-    const selection=selected.size===all.length?null:[...selected], scanAllRegions=$('#scan-all-regions').checked;$('#apply-services').disabled=true;
+    const selection=selected.size===all.length?null:[...selected], scanAllRegions=$('#scan-all-regions').checked, selectedQuotaScope=$('#quota-compartment-scope').value;$('#apply-services').disabled=true;
     try{const applied=await replaceScan(selection,scanAllRegions);if(!applied)return;if(epoch!==drawerEpoch){await poll();return;}
-      try{const preferenceProfile=state.mode==='demo'?'__demo__':state.profile;localStorage.setItem(preferenceKey(preferenceProfile),JSON.stringify(state.selected_services));localStorage.setItem(regionPreferenceKey(preferenceProfile),JSON.stringify(state.scan_all_regions));}catch{toast('Selection applied; browser storage is unavailable so it cannot be remembered.');}
+      try{localStorage.setItem(preferenceKey(profile),JSON.stringify(state.selected_services));localStorage.setItem(regionPreferenceKey(profile),JSON.stringify(state.scan_all_regions));localStorage.setItem(quotaScopePreferenceKey(profile),selectedQuotaScope);}catch{toast('Selection applied; browser storage is unavailable so it cannot be remembered.');}
+      if(view==='quotas'){loadList();}
       closeDrawer();await poll();
     }catch(e){if(epoch===drawerEpoch){$('#service-error').innerHTML=errorMarkup(e);$('#apply-services').disabled=false;}}
   };

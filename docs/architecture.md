@@ -1,3 +1,9 @@
 # Architecture
 
-The canonical architecture overview is [ARCHITECTURE.md](../ARCHITECTURE.md). This file remains as a stable location for the local project contract and references from existing tooling.
+The canonical component overview is [ARCHITECTURE.md](../ARCHITECTURE.md). The OCI SDK boundary is `services/oci_gateway.py`; it constructs clients using local API-key config or a Resource Principal signer. Resource Principal mode is enabled by `OCI_LIMITS_RESOURCE_PRINCIPAL=true`, and uses `OCI_LIMITS_REGION` for regional endpoints.
+
+The container image is pushed to a private OCIR repository by `run/build-container.sh`. `run/deploy-oci-container.sh` creates one named `CI.Standard.A1.Flex` Container Instance in an existing compartment, subnet, and NSG. It uses the Container Instance dynamic-group permission to pull from private OCIR; registry credentials are not passed to the container. The app listens on TCP 8000. Existing NSG rules must allow traffic from the separately managed Load Balancer backend subnet to port 8000. The subnet needs a Service Gateway path to OCIR. This repository does not create or manage a Load Balancer, subnet, NSG, or IAM policy.
+
+Both scripts source the shared `run/.env` by default and accept `ENV_FILE` to select another trusted shell config. A normal deployment is idempotent. Setting `OCI_REDEPLOY=true` explicitly replaces the named instance and attempts to reuse its private IP so the independently managed Load Balancer backend remains stable.
+
+In Resource Principal mode, the UI displays the tenancy name returned by Identity and hides local profile selection. CIMS incidents require a local API-key user identity and are omitted from that mode. Each browser receives an in-memory session with CSRF protection; sessions do not provide user authentication and do not persist across process restarts. Keep the Load Balancer private and restrict it to trusted operators because the app exposes real OCI write operations. Configure allowed host names explicitly and enable Secure cookies when TLS terminates at the Load Balancer.

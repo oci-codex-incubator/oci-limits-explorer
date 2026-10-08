@@ -1,6 +1,6 @@
 # TODO
 
-Current scope is a first-pass, local, single-user application. Unchecked items are not implemented.
+Current scope is a first-pass application for local use or a private OCI Container Instance. Unchecked items are not implemented.
 
 ## Product and authorization
 
@@ -12,19 +12,18 @@ Current scope is a first-pass, local, single-user application. Unchecked items a
 - [ ] Evaluate compartment-scoped modern request listings and controls.
 - [ ] Evaluate session-token authentication and broader subscription/multicloud limit coverage.
 
-## Hardening before any hosted use
+## Hardening before broader use
 
 - [ ] Define user authentication, authorization, session isolation, audit attribution, secret handling, and persistence requirements.
 - [ ] Review browser/API boundaries, dependency and supply-chain controls, logging, and operational recovery for the intended deployment.
 - [ ] Validate a complete least-privilege policy set and live-write procedure with dedicated test resources.
-- [ ] Keep the application loopback-only until the hosted security design is complete.
+- [ ] Keep the Container Instance behind a private, access-restricted Load Balancer until user authentication and authorization are implemented.
 
-## Containerizing and deployment
+## Container deployment follow-up
 
-- [ ] Select and validate a container runtime and target platform; verify OCI identity support for every required service.
-- [ ] Design image build, registry, network exposure, TLS, health checks, resource sizing, deployment, and rollback.
+- [ ] Verify Resource Principal access for each required OCI service using restricted non-admin policies.
+- [ ] Validate TLS termination, Load Balancer health checks, networking, image pull, rollback, and replacement behavior in a dedicated tenancy.
 - [ ] Resolve CIMS user/support identity requirements before considering workload identity for that integration.
-- [ ] Only after deployment design is approved, add container assets and deployment automation. No container image or cloud infrastructure is currently provided.
 
 ## Quality and packaging
 
@@ -33,7 +32,7 @@ Current scope is a first-pass, local, single-user application. Unchecked items a
 - [ ] Benchmark larger service catalogs and scans; evaluate configurable concurrency and throttling.
 - [ ] Expand browser, accessibility, responsive-layout, and escaping coverage.
 - [ ] Evaluate CSV export, saved views, history/snapshots, and optional persistent caching with freshness rules.
-- [ ] Consider quota creation/deletion as a separately reviewed workflow.
+- [ ] Consider quota deletion as a separately reviewed and safeguarded workflow.
 - [ ] Resolve the upstream Starlette/HTTPX test-client deprecation warning when compatible dependencies are available.
 
 ## Completed milestones

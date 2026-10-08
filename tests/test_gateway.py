@@ -4,17 +4,63 @@ from unittest.mock import ANY, Mock
 import oci
 import pytest
 
-from oci_limits.services.oci_gateway import Gateway, all_pages, increase_summary, request_summary
+from oci_limits.services import oci_gateway
+from oci_limits.services.oci_gateway import (
+    Gateway,
+    all_pages,
+    increase_summary,
+    oci_config_file,
+    profiles,
+    request_summary,
+)
 
 
 def gateway():
     g = Gateway.__new__(Gateway)
     g.config = {"user": "synthetic-user", "region": "us-ashburn-1"}
     g.tenancy = "synthetic-tenancy"
+    g.profile = "Synthetic profile"
     g.home = "us-ashburn-1"
     g.regions = ["us-ashburn-1", "us-phoenix-1"]
-    g.compartments = [{"id": "synthetic-root", "name": "Root"}]
+    g.compartments = [
+        {"id": "synthetic-tenancy", "name": "Tenancy root"},
+        {"id": "synthetic-child", "name": "Child"},
+    ]
     return g
+
+
+def test_blank_oci_config_path_uses_home_config(monkeypatch, tmp_path):
+    home = tmp_path / "home"
+    config_dir = home / ".oci"
+    config_dir.mkdir(parents=True)
+    (config_dir / "config").write_text("[LOCAL]\nuser=synthetic-user\n")
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("OCI_CONFIG_FILE", "")
+
+    assert oci_config_file() == str(config_dir / "config")
+    assert profiles() == ["LOCAL"]
+
+
+@pytest.mark.parametrize("resource_principal", [False, True])
+def test_client_uses_sdk_default_signer_for_local_profile(monkeypatch, resource_principal):
+    g = gateway()
+    signer = object() if resource_principal else None
+    g.signer = signer
+    captured = {}
+
+    class Client:
+        def __init__(self, config, **kwargs):
+            captured["config"] = config
+            captured["kwargs"] = kwargs
+
+    monkeypatch.setattr(oci_gateway, "instrument", lambda client, profile, region: client)
+
+    g.client(Client)
+
+    assert captured["config"]["region"] == g.config["region"]
+    assert ("signer" in captured["kwargs"]) is resource_principal
+    if resource_principal:
+        assert captured["kwargs"]["signer"] is signer
 
 
 def test_pagination():
@@ -100,7 +146,7 @@ def test_availability_ad_parameter_and_fractional_values():
     g.client = Mock(return_value=c)
     result = g.availability(
         {"scope": "AD", "ad": "AD-one", "region": g.home, "service": "compute", "name": "cpu"},
-        "synthetic-root",
+        "synthetic-tenancy",
     )
     assert result["fractional_usage"] == 1.5
     assert c.get_resource_availability.call_args.kwargs["availability_domain"] == "AD-one"
@@ -220,9 +266,32 @@ def test_quota_update_uses_home_region_and_original_etag():
     assert g.client.call_args.args[1] == g.home
 
 
+def test_quota_create_uses_selected_compartment_and_home_region():
+    g = gateway()
+    c = Mock()
+    c.create_quota.return_value = oci.response.Response(
+        201,
+        {"etag": "created-etag"},
+        oci.limits.models.Quota(id="created-quota", name="A1 allocation", statements=["rule"]),
+        None,
+    )
+    g.client = Mock(return_value=c)
+    result = g.create_quota(
+        "synthetic-child",
+        "A1 allocation",
+        "Cap A1 usage",
+        ["set compute-core quota x to 4 in compartment Child"],
+    )
+    details = c.create_quota.call_args.args[0]
+    assert details.compartment_id == "synthetic-child"
+    assert details.name == "A1 allocation"
+    assert details.statements == ["set compute-core quota x to 4 in compartment Child"]
+    assert result["etag"] == "created-etag"
+    assert g.client.call_args.args[1] == g.home
+
+
 def test_quota_listing_excludes_policy_statements_until_detail_is_opened():
     g = gateway()
-    g.compartments.append({"id": "synthetic-child", "name": "Child"})
     c = Mock()
     c.list_quotas.return_value = oci.response.Response(
         200,
@@ -238,9 +307,46 @@ def test_quota_listing_excludes_policy_statements_until_detail_is_opened():
     listing = g.quotas()
     assert listing["errors"] == []
     assert listing["items"][0]["name"] == "Large policy"
-    assert listing["items"][0]["container_name"] == "Root"
+    assert listing["items"][0]["container_name"] == "Tenancy root"
     assert "statements" not in listing["items"][0]
     c.list_quotas.assert_called_once_with("synthetic-tenancy", retry_strategy=ANY)
+
+
+def test_quota_listing_all_compartments_collects_results_and_permission_errors():
+    g = gateway()
+    c = Mock()
+
+    def list_quotas(compartment_id, **kwargs):
+        if compartment_id == "synthetic-child":
+            raise oci.exceptions.ServiceError(403, "NotAuthorized", {}, "denied")
+        return oci.response.Response(
+            200,
+            {},
+            [oci.limits.models.Quota(id="root-policy", name="Root policy", statements=["rule"])],
+            None,
+        )
+
+    c.list_quotas.side_effect = list_quotas
+    g.client = Mock(return_value=c)
+    listing = g.quotas(all_compartments=True)
+
+    assert listing["scope"] == "All accessible compartments"
+    assert [row["id"] for row in listing["items"]] == ["root-policy"]
+    assert listing["items"][0]["container_name"] == "Tenancy root"
+    assert "QUOTA_INSPECT" in listing["errors"][0]
+    assert c.list_quotas.call_count == 2
+
+
+def test_quota_delete_uses_home_region_and_etag():
+    g = gateway()
+    c = Mock()
+    g.client = Mock(return_value=c)
+
+    result = g.delete_quota("synthetic-quota", "current-etag")
+
+    c.delete_quota.assert_called_once_with("synthetic-quota", if_match="current-etag")
+    assert result == {"deleted": True, "id": "synthetic-quota"}
+    assert g.client.call_args.args[1] == g.home
 
 
 def test_new_limit_request_collection_pagination_and_details():

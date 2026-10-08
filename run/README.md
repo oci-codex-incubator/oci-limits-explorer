@@ -11,7 +11,7 @@ cp run/.env.example run/.env
 ./run/local.sh
 ```
 
-The shell launcher reads `run/.env`, or the file named by `RUN_ENV_FILE`. The file is trusted shell configuration. Only use a file you control. Repeated launches do not change OCI resources; an occupied port produces a startup error.
+The shell launcher reads `run/.env`, or the path named by `ENV_FILE` (`RUN_ENV_FILE` is also accepted). If neither file exists, it checks the repository root `.env`. It clears `OCI_LIMITS_RESOURCE_PRINCIPAL` so local runs use the OCI profile picker even if the parent shell inherited the container flag. A blank `OCI_CONFIG_FILE` uses `~/.oci/config`. These are trusted shell configuration files; only use a file you control. Repeated launches do not change OCI resources; an occupied port produces a startup error.
 
 **Windows PowerShell**
 
@@ -20,11 +20,33 @@ uv sync
 ./run/local.ps1
 ```
 
-The PowerShell launcher accepts `-Port 8766` and `-NoBrowser`. Set optional values using PowerShell environment variables; it does not source the POSIX `.env` file.
+The PowerShell launcher accepts `-Port 8766` and `-NoBrowser`. It clears `OCI_LIMITS_RESOURCE_PRINCIPAL` and uses the OCI profile picker. Set optional values using PowerShell environment variables; it does not source the POSIX `.env` file.
 
 **Portable command**
 
-`uv run oci-limits` opens the default browser. `uv run oci-limits --no-browser --port 8766` starts just the server. Direct invocation uses the current process environment and does not read `.env`. Stop with Ctrl+C. `uv build` builds the Python package; native standalone installers and hosted/container deployment are not part of v0.1.
+`uv run oci-limits` opens the default browser. `uv run oci-limits --no-browser --port 8766` starts just the server. Direct invocation uses the current process environment and does not read `.env`. Stop with Ctrl+C. `uv build` builds the Python package.
+
+**OCI Container Instance deployment**
+
+The scripts deploy one private `CI.Standard.A1.Flex` Container Instance (1 OCPU, 6 GB) into your existing subnet with its required NSG attached. They do not create or change the separately managed Load Balancer, VCN, subnet, NSG, or IAM resources. The app listens on TCP 8000. Allow TCP 8000 from the Load Balancer backend subnet in the NSG and provide a Service Gateway path from the subnet to OCIR.
+
+Use a local OCI CLI API-key profile with permission to manage the private OCIR repository and Container Instance, plus Docker and an existing private subnet, NSG, and availability domain. The running container uses Resource Principal; its dynamic group needs `read repos` on the repository compartment. Docker login credentials stay in your local credential helper and are not copied into the container.
+
+There is one settings file: copy `run/.env.example` to `run/.env`. Fill only the required deployment fields marked in the file: container region and compartment, availability domain, subnet OCID, NSG OCID, OCIR host, repository compartment and name, image tag, and Load Balancer hostname. The OCI CLI profile is optional and blank uses `DEFAULT`. OCIR region is optional and defaults to the container region. The instance name, shape, and size use built-in defaults. The tenancy registry namespace is queried from OCI. No instance ID or state-file setting is needed; deployment finds the instance by name.
+
+Log in to the regional OCIR host, then build/push and deploy:
+
+```sh
+cp run/.env.example run/.env
+# Fill in the required values in run/.env
+docker login ocir.<region>.oci.oraclecloud.com
+./run/build-container.sh
+./run/deploy-oci-container.sh
+```
+
+Both scripts read the same `run/.env`; use `ENV_FILE=/path/to/trusted-config` only when you need another settings file. The build script creates the private repository if missing, pushes the explicit image tag, and prints its digest. Deployment creates the instance if missing and otherwise leaves it unchanged. To replace the instance with the newly pushed image, explicitly run `OCI_REDEPLOY=true ./run/deploy-oci-container.sh`. It checks the existing instance name, compartment, and private subnet, then attempts to reuse its private IP for the separately managed Load Balancer backend. OCI does not reserve that IP during replacement, so creation can fail if another resource claims it. To roll back, build/push the prior tag and explicitly redeploy it. Check `/health` on port 8000.
+
+The application uses Resource Principal authentication in the container. The container UI displays its tenancy and omits local profile selection. CIMS incidents require a local API-key user profile and are not included in the Resource Principal request list. The API includes real limit-increase, quota, and support writes; the app has no user authentication, so keep the Load Balancer private and restrict it to authorized operators. TLS-terminated Load Balancer access sets the session cookie Secure. Configure the Load Balancer health check for HTTP `/health` on port 8000 and set `OCI_LIMITS_ALLOWED_HOSTS` to its hostname.
 
 **Connection settings**
 
@@ -32,9 +54,13 @@ The PowerShell launcher accepts `-Port 8766` and `-NoBrowser`. Set optional valu
 | --- | --- |
 | `OCI_CONFIG_FILE` | Optional local config file; defaults to the normal OCI config location |
 | `OCI_LIMITS_PORT` | Local port; default 8765 |
+| `OCI_LIMITS_RESOURCE_PRINCIPAL` | Use OCI Resource Principal auth when `true`; enabled in the container image |
+| `OCI_LIMITS_REGION` | OCI region used for Resource Principal clients |
+| `OCI_LIMITS_ALLOWED_HOSTS` | Comma-separated additional HTTP host names allowed by FastAPI |
+| `OCI_LIMITS_COOKIE_SECURE` | Set `true` when browser access uses HTTPS |
 | `OCI_SUPPORT_DOMAIN_ID` | Optional identity-domain identifier needed by Support APIs for non-default domain users |
 
-Configure credentials with OCI's normal API-key setup outside this app. The profile picker shows names only. Private keys, config content, and signing never enter browser responses. API-key profiles are supported; session-token and workload-identity profiles are not supported in v0.1. Encrypted keys must already have a working SDK configuration; there is no interactive passphrase prompt in this version.
+Configure local credentials with OCI's normal API-key setup outside this app. The local profile picker shows names only. Private keys, config content, and signing never enter browser responses. Session-token profiles are not supported for local runs. Encrypted keys must already have a working SDK configuration; there is no interactive passphrase prompt in this version.
 
 **First workflow**
 
@@ -52,7 +78,7 @@ No profiles: verify the local OCI config location and format, then restart. Auth
 
 A quota conflict means someone changed the policy. Copy your draft, close/reopen the policy, and reconcile before saving again. On an uncertain request/comment submission, refresh requests and inspect the outcome before starting another submission. Duplicate protection is in-memory per connection; it does not survive server restart, reconnect, or another browser session.
 
-Reloading the page preserves the current workspace while the server remains running. Reconnecting or restarting the server starts a new workspace and resets demo changes. Live changes remain in OCI. There is no disk cache, credential storage, or cloud deployment. Don't expose this development/local server through a proxy or tunnel.
+Reloading the page preserves the current workspace while the server remains running. Reconnecting or restarting the server starts a new workspace and resets demo changes. Live changes remain in OCI. There is no disk cache or persistent app state. Local runs bind only to loopback; container access should go through the private Load Balancer.
 
 **Application logs**
 

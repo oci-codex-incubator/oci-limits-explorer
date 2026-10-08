@@ -7,5 +7,8 @@ oci_services:
   - limits-increase
   - quotas
   - cims
-deployment: local
-exceptions: []
+  - container-instances
+  - artifacts-container
+deployment: container
+exceptions:
+  - "Load Balancer provisioning and backend/listener changes are managed separately; the container launcher only creates the Container Instance in the supplied subnet and NSG."

@@ -57,6 +57,7 @@ class DemoGateway:
         ]
         self.policy = {
             "id": "demo-quota",
+            "compartment_id": "demo-root",
             "name": "Development compute allowance",
             "description": "Keep development consumption within its allocated budget.",
             "container_name": "Tenancy root",
@@ -65,6 +66,7 @@ class DemoGateway:
                 "set compute-core quota standard-a1-core-count to 24 in compartment Development"
             ],
         }
+        self.created_policies = []
 
     def discover_services(self, publish, canceled):
         services = [
@@ -177,10 +179,11 @@ class DemoGateway:
             pattern = (
                 r"set compute-core quota standard-a1-core-count to (\d+) in compartment Development"
             )
-            for statement in self.policy["statements"]:
-                match = re.fullmatch(pattern, statement)
-                if match:
-                    quota = int(match.group(1))
+            if self.policy:
+                for statement in self.policy["statements"]:
+                    match = re.fullmatch(pattern, statement)
+                    if match:
+                        quota = int(match.group(1))
         if compartment != "demo-root" and used is not None:
             used //= 3
         return {
@@ -191,27 +194,68 @@ class DemoGateway:
             "effective_quota_value": quota,
         }
 
-    def quotas(self):
+    def quotas(self, all_compartments=False):
+        policies = ([self.policy] if self.policy else []) + self.created_policies
+        allowed = {item["id"] for item in self.compartments} if all_compartments else {"demo-root"}
         return {
             "items": [
-                {key: value for key, value in deepcopy(self.policy).items() if key != "statements"}
+                {key: value for key, value in deepcopy(policy).items() if key != "statements"}
+                for policy in deepcopy(policies)
+                if policy["compartment_id"] in allowed
             ],
             "errors": [],
-            "scope": "Tenancy root",
+            "scope": "All accessible compartments" if all_compartments else "Tenancy root",
         }
 
     def quota(self, key):
-        if key != self.policy["id"]:
-            raise KeyError(key)
-        return deepcopy(self.policy)
+        if self.policy and key == self.policy["id"]:
+            return deepcopy(self.policy)
+        for policy in self.created_policies:
+            if key == policy["id"]:
+                return deepcopy(policy)
+        raise KeyError(key)
 
     def update_quota(self, key, statements, etag):
-        self.quota(key)
-        if etag != self.policy["etag"]:
+        policy = (
+            self.policy
+            if self.policy and key == self.policy["id"]
+            else next((policy for policy in self.created_policies if policy["id"] == key), None)
+        )
+        if policy is None:
+            raise KeyError(key)
+        if etag != policy["etag"]:
             raise QuotaConflict()
-        self.policy["statements"] = statements
-        self.policy["etag"] = str(int(etag) + 1)
-        return deepcopy(self.policy)
+        policy["statements"] = statements
+        policy["etag"] = str(int(etag) + 1)
+        return deepcopy(policy)
+
+    def create_quota(self, compartment_id, name, description, statements):
+        compartment = next(
+            (item for item in self.compartments if item["id"] == compartment_id), None
+        )
+        if compartment is None:
+            raise ValueError("Choose an accessible compartment for this quota policy")
+        policy = {
+            "id": f"demo-quota-{uuid4()}",
+            "compartment_id": compartment_id,
+            "name": name,
+            "description": description,
+            "container_name": compartment["name"],
+            "etag": "1",
+            "statements": statements,
+        }
+        self.created_policies.append(policy)
+        return deepcopy(policy)
+
+    def delete_quota(self, key, etag):
+        policy = self.quota(key)
+        if etag != policy["etag"]:
+            raise QuotaConflict()
+        if key == self.policy["id"]:
+            self.policy = None
+        else:
+            self.created_policies = [item for item in self.created_policies if item["id"] != key]
+        return {"deleted": True, "id": key}
 
     def requests(self):
         return deepcopy(self.tickets)

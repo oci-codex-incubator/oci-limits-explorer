@@ -13,10 +13,22 @@ from .app_logs import event, sanitize
 from .service_catalog import service_entry
 
 
+def resource_principal_enabled():
+    return os.getenv("OCI_LIMITS_RESOURCE_PRINCIPAL", "false").strip().lower() in {
+        "1",
+        "true",
+        "yes",
+    }
+
+
 def profiles():
     parser = configparser.ConfigParser(interpolation=None)
-    parser.read(os.path.expanduser(os.getenv("OCI_CONFIG_FILE", "~/.oci/config")))
+    parser.read(oci_config_file())
     return (["DEFAULT"] if parser.defaults() else []) + parser.sections()
+
+
+def oci_config_file():
+    return os.path.expanduser(os.getenv("OCI_CONFIG_FILE") or "~/.oci/config")
 
 
 SCAN_WORKERS = 8
@@ -153,23 +165,29 @@ def increase_summary(data, region=None):
 
 
 class Gateway:
-    def __init__(self, profile):
-        if profile not in profiles():
-            raise ValueError("Unknown profile")
-        self.profile = profile
+    def __init__(self, profile=None):
+        self.signer = None
+        if resource_principal_enabled():
+            self.signer = oci.auth.signers.get_resource_principals_signer()
+            self.config = {"region": os.getenv("OCI_LIMITS_REGION") or self.signer.region}
+            self.tenancy = self.signer.tenancy_id
+            self.profile = "Resource Principal"
+        else:
+            if profile not in profiles():
+                raise ValueError("Unknown profile")
+            self.profile = profile
+            self.config = oci.config.from_file(oci_config_file(), profile)
+            if self.config.get("security_token_file"):
+                raise ValueError("Only API-key profiles are supported")
+            oci.config.validate_config(self.config)
+            self.tenancy = self.config["tenancy"]
         self.catalog_by_region = {}
-        self.config = oci.config.from_file(
-            os.path.expanduser(os.getenv("OCI_CONFIG_FILE", "~/.oci/config")), profile
-        )
-        if self.config.get("security_token_file"):
-            raise ValueError("Only API-key profiles are supported")
-        oci.config.validate_config(self.config)
-        self.tenancy = self.config["tenancy"]
-        self.profile_region = self.config["region"]
         identity = self.client(oci.identity.IdentityClient)
-        regions = identity.list_region_subscriptions(self.tenancy).data
-        self.regions = [r.region_name for r in regions if r.status == "READY"]
-        self.home = next(r.region_name for r in regions if r.is_home_region)
+        subscriptions = identity.list_region_subscriptions(self.tenancy).data
+        self.regions = [r.region_name for r in subscriptions if r.status == "READY"]
+        self.home = next(r.region_name for r in subscriptions if r.is_home_region)
+        self.profile_region = self.config["region"]
+        self.tenancy_name = identity.get_tenancy(self.tenancy).data.name
         self.compartments = [{"id": self.tenancy, "name": "Tenancy root"}]
         self.discovery_error = None
         try:
@@ -188,8 +206,16 @@ class Gateway:
 
     def client(self, cls, region=None):
         config = dict(self.config, region=region or self.config["region"])
+        client_options = {
+            "timeout": (5, 30),
+            "retry_strategy": oci.retry.NoneRetryStrategy(),
+        }
+        # Omitting signer lets the SDK create its default API-key signer from config.
+        # Passing signer=None explicitly disables that SDK default.
+        if getattr(self, "signer", None) is not None:
+            client_options["signer"] = self.signer
         return instrument(
-            cls(config, timeout=(5, 30), retry_strategy=oci.retry.NoneRetryStrategy()),
+            cls(config, **client_options),
             getattr(self, "profile", "unknown"),
             config["region"],
         )
@@ -345,22 +371,69 @@ class Gateway:
             .data
         )
 
-    def quotas(self):
-        client = self.client(oci.limits.QuotasClient, self.home)
-        compartment = next(
-            (compartment for compartment in self.compartments if compartment["id"] == self.tenancy),
-            self.compartments[0],
+    def quotas(self, all_compartments=False):
+        targets = self.compartments if all_compartments else self.compartments[:1]
+
+        def list_compartment(compartment):
+            try:
+                client = self.client(oci.limits.QuotasClient, self.home)
+                quotas = all_pages(client.list_quotas, compartment["id"])
+                rows = [
+                    {
+                        key: value
+                        for key, value in oci.util.to_dict(quota).items()
+                        if key != "statements"
+                    }
+                    | {"container_name": compartment["name"]}
+                    for quota in quotas
+                ]
+                return rows, None
+            except Exception as exc:
+                if isinstance(exc, oci.exceptions.ServiceError) and exc.status == 403:
+                    message = (
+                        f"Missing OCI IAM permission QUOTA_INSPECT for compartment "
+                        f"{compartment['name']}."
+                    )
+                else:
+                    message = f"{compartment['name']}: {safe_error(exc)}"
+                event(
+                    "WARNING",
+                    message,
+                    operation="quotas",
+                    profile=self.profile,
+                    region=self.home,
+                    compartment=compartment["name"],
+                )
+                return [], message
+
+        rows, errors = [], []
+        with ThreadPoolExecutor(max_workers=SCAN_WORKERS) as pool:
+            futures = [pool.submit(list_compartment, compartment) for compartment in targets]
+            for future in as_completed(futures):
+                items, error = future.result()
+                rows.extend(items)
+                if error:
+                    errors.append(error)
+        rows.sort(
+            key=lambda row: (row["container_name"].casefold(), row.get("name", "").casefold())
         )
-        rows = [
-            {key: value for key, value in oci.util.to_dict(quota).items() if key != "statements"}
-            | {"container_name": compartment["name"]}
-            for quota in all_pages(client.list_quotas, self.tenancy)
-        ]
-        return {"items": rows, "errors": [], "scope": compartment["name"]}
+        return {
+            "items": rows,
+            "errors": errors,
+            "scope": "All accessible compartments" if all_compartments else "Tenancy root",
+        }
 
     def quota(self, key):
         response = self.client(oci.limits.QuotasClient, self.home).get_quota(key)
-        return oci.util.to_dict(response.data) | {"etag": response.headers.get("etag")}
+        result = oci.util.to_dict(response.data)
+        compartment = next(
+            (item for item in self.compartments if item["id"] == result.get("compartment_id")),
+            None,
+        )
+        return result | {
+            "etag": response.headers.get("etag"),
+            "container_name": compartment["name"] if compartment else "Unknown compartment",
+        }
 
     def update_quota(self, key, statements, etag):
         client = self.client(oci.limits.QuotasClient, self.home)
@@ -369,10 +442,34 @@ class Gateway:
         )
         return self.quota(key)
 
+    def create_quota(self, compartment_id, name, description, statements):
+        compartment = next(
+            (item for item in self.compartments if item["id"] == compartment_id), None
+        )
+        if compartment is None:
+            raise ValueError("Choose an accessible compartment for this quota policy")
+        client = self.client(oci.limits.QuotasClient, self.home)
+        response = client.create_quota(
+            oci.limits.models.CreateQuotaDetails(
+                compartment_id=compartment_id,
+                name=name,
+                description=description,
+                statements=statements,
+            )
+        )
+        return oci.util.to_dict(response.data) | {"etag": response.headers.get("etag")}
+
+    def delete_quota(self, key, etag):
+        client = self.client(oci.limits.QuotasClient, self.home)
+        client.delete_quota(key, if_match=etag)
+        return {"deleted": True, "id": key}
+
     def support(self):
         return self.client(oci.cims.IncidentClient, self.home)
 
     def support_args(self):
+        if getattr(self, "signer", None) is not None:
+            raise ValueError("CIMS support incidents require a local API-key user profile")
         args = {"ocid": self.config["user"], "homeregion": self.home}
         if os.getenv("OCI_SUPPORT_DOMAIN_ID"):
             args["domainid"] = os.environ["OCI_SUPPORT_DOMAIN_ID"]
@@ -395,19 +492,21 @@ class Gateway:
                 region,
             )
             for region in dict.fromkeys([self.home, *self.regions])
-        ] + [
-            (
-                "CIMS incidents",
-                lambda: all_pages(
-                    self.support().list_incidents,
-                    self.tenancy,
-                    problem_type="LIMIT",
-                    **self.support_args(),
-                ),
-                request_summary,
-                self.home,
-            ),
         ]
+        if getattr(self, "signer", None) is None:
+            sources.append(
+                (
+                    "CIMS incidents",
+                    lambda: all_pages(
+                        self.support().list_incidents,
+                        self.tenancy,
+                        problem_type="LIMIT",
+                        **self.support_args(),
+                    ),
+                    request_summary,
+                    self.home,
+                )
+            )
         for source, fetch, convert, region in sources:
             try:
                 data = fetch()
@@ -415,9 +514,7 @@ class Gateway:
                     item = convert(oci.util.to_dict(entry))
                     item["request_region"] = item.get("request_region") or region
                     item["source"] = (
-                        "Limits Increase API"
-                        if source.startswith("Limits Increase")
-                        else source
+                        "Limits Increase API" if source.startswith("Limits Increase") else source
                     )
                     rows.append(item)
                 event(
@@ -437,7 +534,11 @@ class Gateway:
             "items": rows,
             "errors": errors,
             "all_sources_failed": len(errors) == len(sources),
-            "scope": "Tenancy root across subscribed ready regions; CIMS LIMIT incidents in the home region",
+            "scope": (
+                "Tenancy root across subscribed ready regions; CIMS LIMIT incidents in the home region"
+                if getattr(self, "signer", None) is None
+                else "Limits Increase API requests across subscribed ready regions; CIMS requires a local user profile"
+            ),
         }
 
     def requests(self):

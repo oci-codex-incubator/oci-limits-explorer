@@ -2,6 +2,7 @@ from threading import Event
 from time import monotonic, sleep
 from uuid import uuid4
 
+import oci
 import pytest
 from fastapi.testclient import TestClient
 
@@ -126,6 +127,99 @@ def test_quota_update_rejects_policies_larger_than_editor_limit(client):
         json={"statements": ["statement"] * 101, "etag": policy["etag"]},
     )
     assert response.status_code == 422
+
+
+def test_quota_create_and_deduplication(client):
+    payload = {
+        "compartment_id": "demo-root",
+        "name": "Production A1 allowance",
+        "description": "Limit A1 cores for the production compartment.",
+        "statements": [
+            "set compute-core quota standard-a1-core-count to 48 in compartment Production"
+        ],
+        "operation_id": str(uuid4()),
+    }
+    created = client.post("/api/quotas", json=payload)
+    assert created.status_code == 200, created.text
+    replay = client.post("/api/quotas", json=payload)
+    assert replay.json()["id"] == created.json()["id"]
+    assert created.json()["statements"] == payload["statements"]
+    assert any(
+        item["id"] == created.json()["id"] for item in client.get("/api/quotas").json()["items"]
+    )
+
+
+def test_quota_create_selects_compartment_and_delete_removes_policy(client):
+    payload = {
+        "compartment_id": "demo-production",
+        "name": "Production cap",
+        "description": "Demo policy in Production.",
+        "statements": [
+            "set compute-core quota standard-a1-core-count to 20 in compartment Production"
+        ],
+        "operation_id": str(uuid4()),
+    }
+    created = client.post("/api/quotas", json=payload)
+    assert created.status_code == 200
+    assert created.json()["container_name"] == "Production"
+    assert created.json()["compartment_id"] == "demo-production"
+    assert created.json()["id"] not in {
+        policy["id"] for policy in client.get("/api/quotas?scope=root").json()["items"]
+    }
+    assert any(
+        policy["id"] == created.json()["id"]
+        for policy in client.get("/api/quotas?scope=all").json()["items"]
+    )
+
+    deleted = client.request(
+        "DELETE",
+        "/api/quota",
+        params={"key": created.json()["id"]},
+        json={"etag": created.json()["etag"], "operation_id": str(uuid4())},
+    )
+    assert deleted.status_code == 200
+    assert deleted.json()["deleted"] is True
+    assert all(
+        policy["id"] != created.json()["id"]
+        for policy in client.get("/api/quotas?scope=all").json()["items"]
+    )
+
+
+def test_quota_permission_denial_is_clear_and_logged(client, monkeypatch):
+    def delete_quota(self, key, etag):
+        raise oci.exceptions.ServiceError(
+            403, "NotAuthorized", {"opc-request-id": "request-id"}, "denied"
+        )
+
+    monkeypatch.setattr(DemoGateway, "delete_quota", delete_quota)
+    response = client.request(
+        "DELETE",
+        "/api/quota",
+        params={"key": "demo-quota"},
+        json={"etag": "1", "operation_id": str(uuid4())},
+    )
+
+    assert response.status_code == 403
+    assert "QUOTA_DELETE" in response.json()["detail"]
+    entries = client.get("/api/logs").json()["entries"]
+    assert any("QUOTA_DELETE" in entry["message"] for entry in entries)
+
+
+def test_uncertain_quota_delete_is_not_replayed(client, monkeypatch):
+    calls = []
+
+    def delete_quota(self, key, etag):
+        calls.append(key)
+        raise TimeoutError("uncertain delete")
+
+    monkeypatch.setattr(DemoGateway, "delete_quota", delete_quota)
+    body = {"etag": "1", "operation_id": str(uuid4())}
+    first = client.request("DELETE", "/api/quota?key=demo-quota", json=body)
+    retry = client.request("DELETE", "/api/quota?key=demo-quota", json=body)
+
+    assert first.status_code == 502
+    assert retry.status_code == 409
+    assert calls == ["demo-quota"]
 
 
 def test_uncertain_write_not_replayed(client, monkeypatch):
