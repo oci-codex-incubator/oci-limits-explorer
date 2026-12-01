@@ -178,7 +178,16 @@ class Gateway:
             self.profile = profile
             self.config = oci.config.from_file(oci_config_file(), profile)
             if self.config.get("security_token_file"):
-                raise ValueError("Only API-key profiles are supported")
+                # Read explicit fields without ConfigParser's DEFAULT inheritance.
+                # A CLI session in DEFAULT must not disable named API-key users.
+                explicit = configparser.ConfigParser(interpolation=None, default_section="")
+                explicit.read(oci_config_file())
+                if (
+                    not explicit.get(profile, "user", fallback=None)
+                    or explicit.get(profile, "security_token_file", fallback=None)
+                ):
+                    raise ValueError("Only API-key profiles are supported")
+                self.config.pop("security_token_file")
             oci.config.validate_config(self.config)
             self.tenancy = self.config["tenancy"]
         self.catalog_by_region = {}

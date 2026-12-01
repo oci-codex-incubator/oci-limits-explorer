@@ -41,6 +41,45 @@ def test_blank_oci_config_path_uses_home_config(monkeypatch, tmp_path):
     assert profiles() == ["LOCAL"]
 
 
+@pytest.mark.parametrize("profile", ["API_KEY", "DEFAULT", "SESSION", "INHERITED_SESSION"])
+def test_api_key_profile_overrides_inherited_session_token(monkeypatch, tmp_path, profile):
+    config_file = tmp_path / "config"
+    key_file = tmp_path / "synthetic-key"
+    key_file.write_text("synthetic placeholder; SDK client is mocked")
+    config_file.write_text(
+        "[DEFAULT]\nsecurity_token_file=synthetic-token\n"
+        "region=us-ashburn-1\ntenancy=synthetic-tenancy\n"
+        f"fingerprint=synthetic-fingerprint\nkey_file={key_file}\n"
+        "[API_KEY]\nuser=synthetic-user\n"
+        "[SESSION]\nuser=synthetic-user\nsecurity_token_file=explicit-token\n"
+        "[INHERITED_SESSION]\nregion=us-phoenix-1\n"
+    )
+    monkeypatch.setenv("OCI_CONFIG_FILE", str(config_file))
+    monkeypatch.delenv("OCI_LIMITS_RESOURCE_PRINCIPAL", raising=False)
+    validate = Mock()
+    monkeypatch.setattr(oci.config, "validate_config", validate)
+    identity = Mock()
+    identity.list_region_subscriptions.return_value.data = [
+        SimpleNamespace(region_name="us-ashburn-1", status="READY", is_home_region=True)
+    ]
+    identity.get_tenancy.return_value.data.name = "Synthetic tenancy"
+    identity.list_compartments.return_value = oci.response.Response(200, {}, [], None)
+    client = Mock(return_value=identity)
+    monkeypatch.setattr(Gateway, "client", client)
+
+    if profile != "API_KEY":
+        with pytest.raises(ValueError, match="Only API-key profiles"):
+            Gateway(profile)
+        client.assert_not_called()
+        return
+
+    result = Gateway(profile)
+    assert result.config["user"] == "synthetic-user"
+    assert "security_token_file" not in result.config
+    validate.assert_called_once_with(result.config)
+    assert result.regions == ["us-ashburn-1"]
+
+
 @pytest.mark.parametrize("resource_principal", [False, True])
 def test_client_uses_sdk_default_signer_for_local_profile(monkeypatch, resource_principal):
     g = gateway()
