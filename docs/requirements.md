@@ -1,10 +1,10 @@
 # Runtime and OCI access reference
 
-The [README](../README.md#tenancy-permissions) is the canonical setup and permission guide, including example read-only/catalog and quota-editor policies. This reference maps the implemented API calls to their scopes. Policy examples have not been live-validated with a minimally privileged group.
+The [README](../README.md) covers setup and features; this reference maps implemented API calls to their scopes and access requirements. Policy examples have not been live-validated with a minimally privileged group.
 
 ## Runtime
 
-Python 3.12+, uv, and a browser are needed locally. Local live access uses an OCI API-key profile. Container deployment requires OCI CLI API-key authentication, Docker, Container Instances, and a private OCIR repository. The instance uses an existing compartment, subnet, NSG, and availability domain. The subnet needs Service Gateway access to OCIR; the NSG needs ingress TCP 8000 from the Load Balancer backend network. The Load Balancer is managed separately. See [run/README.md](../run/README.md) for configuration variables and commands.
+Python 3.12+, uv, and a browser are needed locally. Local live access uses an OCI API-key profile. Container deployment uses the OCI CLI, an existing compartment, subnet, NSG, and availability domain. Private OCIR pulls use a Service Gateway. Public GHCR pulls use DNS and outbound HTTPS through a NAT Gateway, with `crane` for registry preflight. Docker is used by the publisher. The NSG needs ingress TCP 8000 from the separately managed private Load Balancer. See [run/README.md](../run/README.md) for configuration and commands.
 
 ## Operations and scopes
 
@@ -21,8 +21,10 @@ Python 3.12+, uv, and a browser are needed locally. Local live access uses an OC
 | Modern withdrawal | Limits Increase `cancel_limits_increase_request` | Request's region. Separate write authorization; app requires IN_PROGRESS and a matching ETag. Cancels all request items. |
 | Legacy requests | CIMS `list_incidents`, `get_incident`, `list_incident_resource_types` | Tenancy root/home region, `LIMIT` problem type, configured API-key user; applicable support registration and user-group visibility. |
 | Legacy create/comment | CIMS `create_incident`, `update_incident` | Applicable support create/edit privileges; no successful live create verification claimed. |
+| Technical support list/details | CIMS `list_incidents`, `get_incident` | Tenancy root/home region, `TECH` problem type, configured API-key user and support registration; separate from CIMS LIMIT incidents. |
+| Technical support options/create/comment | CIMS `validate_user`, `create_incident`, `update_incident` | Options return authorized support user groups. Create sends title, description, severity, and an optional group. Comments require an active ticket and explicit Oracle write permission; updates send the returned ETag when available. Writes disable automatic SDK retries. |
 
-CIMS receives user and home-region context and optional `OCI_SUPPORT_DOMAIN_ID`. That variable is process-wide. Support-account registration is not equivalent to IAM access to the separate Limits Increase API. Quota deletion remains outside scope.
+CIMS receives user and home-region context and optional identity-domain context from the selected profile's `domain_id`, falling back to process-wide `OCI_SUPPORT_DOMAIN_ID`. Technical support requires a local API-key user profile; Resource Principal access is rejected. Live creation does not send structured service/category/region fields: include affected service and region in the description. Demo mode offers synthetic service/category/region choices. Support-account registration is not equivalent to IAM access to the separate Limits Increase API.
 
 ## Resource Principal and deployment permissions
 
@@ -30,7 +32,7 @@ Create a dynamic group whose matching rule selects only the intended Container I
 
 In OCI, create a dynamic group with a rule such as `ALL {resource.type='computecontainerinstance', resource.compartment.id='<container-instance-compartment-ocid>'}`. Add policies scoped to only that group and the resources it must read. Starting statements are `Allow dynamic-group <dynamic-group-name> to inspect limits in tenancy` and `Allow dynamic-group <dynamic-group-name> to read repos in compartment <registry-compartment-name>`. The latter lets the Container Instance pull its private image without injecting a registry password. Add quota, identity, modern request, and optional write statements only as needed by the app controls you plan to use. See Oracle's [Container Instances IAM policy reference](https://docs.oracle.com/en-us/iaas/Content/container-instances/permissions/policy-reference.htm), [service limits permissions](https://docs.oracle.com/en-us/iaas/Content/General/service-limits/overview.htm), and [Python SDK Resource Principal signer reference](https://docs.oracle.com/en-us/iaas/tools/python/latest/api/signing.html).
 
-The deployment operator uses local OCI CLI API-key authentication, selected by `OCI_CLI_PROFILE` if needed, and needs permission to manage the OCIR repository and create/read Container Instances and use the existing subnet and NSG. Docker uses the operator's local credential helper for registry push. The running app uses Resource Principal; no registry token is passed to the Container Instance. `OCI_REDEPLOY=true` explicitly deletes and recreates the named instance after checking its current private IP and subnet; OCI does not reserve that IP during replacement.
+The deployment operator uses local OCI CLI API-key authentication, selected by `OCI_CLI_PROFILE` if needed, and needs permission to manage Container Instances and use the existing subnet and NSG. The OCIR publisher also needs permission to manage the OCIR repository. Public GHCR deployment needs no repository IAM grant. Docker uses the publisher's local credential storage for registry push. The running app uses Resource Principal for OCI APIs. `OCI_REDEPLOY=true` explicitly deletes and recreates the named instance after checking its current private IP and subnet. OCI releases that IP during replacement.
 
 ## Source references
 

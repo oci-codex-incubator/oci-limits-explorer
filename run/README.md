@@ -26,7 +26,37 @@ The PowerShell launcher accepts `-Port 8766` and `-NoBrowser`. It clears `OCI_LI
 
 `uv run oci-limits` opens the default browser. `uv run oci-limits --no-browser --port 8766` starts just the server. Direct invocation uses the current process environment and does not read `.env`. Stop with Ctrl+C. `uv build` builds the Python package.
 
-**OCI Container Instance deployment**
+## Publish to GHCR
+
+The publisher uses Docker with Buildx to build the current checkout for Linux ARM64 (OCI A1). Use a GitHub personal access token (classic) with `write:packages` and access to the target namespace. Authorize SSO if required. Supply the token as `GHCR_TOKEN` through your shell or secret manager. Docker stores the login using its configured credential helper or configuration file.
+
+```sh
+cp run/.env.ghcr-publish.example run/.env.ghcr-publish
+# Set GHCR_USERNAME to the account that owns the token.
+RUN_ENV_FILE=run/.env.ghcr-publish ./run/publish-ghcr.sh --check-config
+RUN_ENV_FILE=run/.env.ghcr-publish ./run/publish-ghcr.sh
+```
+
+The publisher pushes the explicit tag and prints its digest. Buildx can replace a tag you reuse, so use a fresh version tag for each release. The build uses the working tree, including uncommitted source changes.
+
+GitHub creates new packages as private. After publication, make the package public for anonymous pulls. Verify anonymous access using a clean Docker configuration, as the deploy script does with `crane`. Once verified, update the root README with the package link and release digest. [GitHub Container Registry guide](https://docs.github.com/en/packages/working-with-a-github-packages-registry/working-with-the-container-registry)
+
+## Deploy a public GHCR image
+
+OCI Container Instances pulls the tagged image directly. The deploy script uses the OCI CLI and `crane` for read-only preflight checks. The private subnet needs DNS resolution, a NAT Gateway route, and outbound TCP 443 to GHCR and its layer endpoints. Allow TCP 8000 from the private Load Balancer to the backend. [OCI Container Instance creation guide](https://docs.oracle.com/en-us/iaas/Content/container-instances/creating-a-container-instance.htm)
+
+```sh
+cp run/.env.ghcr-deploy.example run/.env.ghcr-deploy
+# Fill in the OCI target, CLI profile if needed, and allowed hosts.
+RUN_ENV_FILE=run/.env.ghcr-deploy ./run/deploy-oci-container.sh --check-config
+RUN_ENV_FILE=run/.env.ghcr-deploy ./run/deploy-oci-container.sh
+```
+
+`OCI_IMAGE_REF` selects the public GHCR path. The deploy file sets the app's Resource Principal flag, workload region, allowed hosts, and Secure cookie flag. The workload region defaults to the Container Instance region. The image listens on its default port 8000. For an IP-based HTTP probe, include its backend IP in `OCI_LIMITS_ALLOWED_HOSTS` alongside the application hostname. The probe expects HTTP 200.
+
+To replace the current Container Instance with the GHCR release, set `OCI_REDEPLOY=true` on the same command. A same-subnet replacement requests the current private IP and incurs downtime. After deployment, verify the separately managed private Load Balancer backend on the reported IP and port 8000. For rollback, select the prior release in `OCI_IMAGE_REF` or use the existing OCIR settings file, then run with `OCI_REDEPLOY=true`. The OCI CLI profile needs permission to manage the Container Instance and use its subnet and NSG. The workload's dynamic group needs the application's OCI API permissions.
+
+## Deploy a private OCIR image
 
 The scripts deploy one private `CI.Standard.A1.Flex` Container Instance (1 OCPU, 6 GB) into your existing subnet with its required NSG attached. They do not create or change the separately managed Load Balancer, VCN, subnet, NSG, or IAM resources. The app listens on TCP 8000. Allow TCP 8000 from the Load Balancer backend subnet in the NSG and provide a Service Gateway path from the subnet to OCIR.
 
@@ -64,11 +94,11 @@ The application uses Resource Principal authentication in the container. The con
 | --- | --- |
 | `OCI_CONFIG_FILE` | Optional local config file; defaults to the normal OCI config location |
 | `OCI_LIMITS_PORT` | Local port; default 8765 |
-| `OCI_LIMITS_RESOURCE_PRINCIPAL` | Use OCI Resource Principal auth when `true`; enabled in the container image |
+| `OCI_LIMITS_RESOURCE_PRINCIPAL` | Use OCI Resource Principal auth when `true`; enabled by default by the OCI deploy script |
 | `OCI_LIMITS_REGION` | OCI region used for Resource Principal clients |
 | `OCI_LIMITS_ALLOWED_HOSTS` | Comma-separated additional HTTP host names allowed by FastAPI |
 | `OCI_LIMITS_COOKIE_SECURE` | Set `true` when browser access uses HTTPS |
-| `OCI_SUPPORT_DOMAIN_ID` | Optional identity-domain identifier needed by Support APIs for non-default domain users |
+| `OCI_SUPPORT_DOMAIN_ID` | Optional process-wide identity-domain fallback for Support APIs; the selected OCI profile's `domain_id` takes precedence |
 
 Configure local credentials with OCI's normal API-key setup outside this app. The local profile picker shows names only. Private keys, config content, and signing never enter browser responses. Session-token profiles are not supported for local runs. Encrypted keys must already have a working SDK configuration; there is no interactive passphrase prompt in this version.
 
@@ -78,7 +108,10 @@ Configure local credentials with OCI's normal API-key setup outside this app. Th
 2. Choose Request increase, enter a new total and justification, then create the demo request.
 3. Open Increase requests to review the demo request; modern request comments use OCI Console.
 4. Try Quota policies → Review policy → Review changes → Apply demo change.
-5. Choose your OCI profile and Connect for live data. Create/comment/apply/withdraw controls perform real OCI writes in live mode; normal browsing is read-only.
+5. Open Support tickets to search/filter sample technical incidents, create a demo ticket after review, and post a demo comment on an active writable ticket.
+6. Choose your OCI profile and Connect for live data. Create/comment/apply/delete/withdraw controls perform real OCI writes in live mode; normal browsing is read-only.
+
+Live Support tickets use the connected local API-key user in the home region. Creation accepts a title, description, severity, and optional support user group; include the affected service and region in the description. The group list comes from Oracle user validation; leaving it blank lets Oracle select an authorized group. Comments are available only when Oracle explicitly grants write permission on an active ticket. Resource Principal mode cannot access live technical tickets; its Support tickets view offers the synthetic Demo workspace.
 
 Live discovery first lists service names in the tenancy home region. On the first connection for a profile, choose services before fetching limit definitions and values. Use Services to load to select individual services, entire groups, All, None, or Common infrastructure; enable Scan all subscribed regions there only when you need non-home-region limits. Grouping is a convenience heuristic, not an OCI category. Choices are stored per profile in this browser and applied automatically on later connections. Limit loading uses eight workers shared across selected service/region pairs. Stop scan keeps results already received and discards late responses; Refresh reloads only the selected services. Values arrive service by service. Availability loads when opening a resource and selecting a compartment. Quotas and requests load when their view opens. Full-tree usage scans and persistent caching are deferred.
 
@@ -86,7 +119,7 @@ Live discovery first lists service names in the tenancy home region. On the firs
 
 No profiles: verify the local OCI config location and format, then restart. Authentication problems: check the API key, SDK profile values, key permissions, and supported auth mode. Missing resources: open Scan details; inaccessible compartments/services are reported separately from empty results. Support access can fail independently of Limits access. For CIMS access, complete Oracle support registration and ask the support administrator to grant the required privileges; modern Limits Increase API access is separate. For modern increase requests, the form loads OCI's required questions and submits to the selected limit's region. If OCI rejects the request, retain the request ID from Application logs for diagnosis.
 
-A quota conflict means someone changed the policy. Copy your draft, close/reopen the policy, and reconcile before saving again. On an uncertain request/comment submission, refresh requests and inspect the outcome before starting another submission. Duplicate protection is in-memory per connection; it does not survive server restart, reconnect, or another browser session.
+A quota conflict means someone changed the policy. Copy your draft, close/reopen the policy, and reconcile before saving or deleting again. On an uncertain request/comment submission, refresh the relevant request or ticket list and inspect the outcome before starting another submission. Duplicate protection is in-memory per connection; it does not survive server restart, reconnect, or another browser session.
 
 Reloading the page preserves the current workspace while the server remains running. Reconnecting or restarting the server starts a new workspace and resets demo changes. Live changes remain in OCI. There is no disk cache or persistent app state. Local runs bind only to loopback; container access should go through the private Load Balancer.
 

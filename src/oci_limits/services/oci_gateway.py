@@ -6,6 +6,7 @@ from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from time import monotonic
 
+import nh3
 import oci
 
 from .api_trace import instrument
@@ -122,6 +123,89 @@ def request_summary(data):
         ],
         "problem_type": data.get("problem_type") or "LIMIT",
     }
+
+
+def support_comment_html(text):
+    """Allow basic formatting from OCI without executable or embedded content."""
+    return nh3.clean(
+        text,
+        tags={
+            "p", "div", "span", "br", "strong", "b", "em", "i", "u", "s",
+            "ul", "ol", "li", "pre", "code", "blockquote", "a",
+            "table", "thead", "tbody", "tr", "th", "td", "hr",
+        },
+        attributes={"a": {"href", "title"}},
+        url_schemes={"https", "http"},
+        url_relative="deny",
+    )
+
+
+class _SupportPermissionAlias:
+    """Keep the wire's writePermitted field, which generated CIMS models omit."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        # Keep the actual JSON type: only a boolean True may authorize a write.
+        self.swagger_types["write_permitted"] = "object"
+        self.attribute_map["write_permitted"] = "writePermitted"
+        self.write_permitted = None
+
+
+class _SupportIncident(_SupportPermissionAlias, oci.cims.models.Incident):
+    pass
+
+
+class _SupportIncidentSummary(_SupportPermissionAlias, oci.cims.models.IncidentSummary):
+    pass
+
+
+def support_summary(data):
+    """Return ticket fields only; keep contacts and account data server-side."""
+    ticket = data.get("ticket") or {}
+    resources = ticket.get("resource_list") or []
+    technical = next((r for r in resources if (r.get("item") or {}).get("type") == "tech"), {})
+    item = technical.get("item") or {}
+    permission = data.get("is_write_permitted")
+    alias = data.get("write_permitted")
+    if permission is False or alias is False:
+        permission = False
+    elif permission is None:
+        permission = alias
+    result = request_summary(data)
+    result.update(
+        title=ticket.get("title") or "Technical support request",
+        severity=ticket.get("severity") or "UNKNOWN",
+        service=item.get("name") or (data.get("incident_type") or {}).get("label") or "Unknown",
+        category=(item.get("sub_category") or {}).get("name")
+        or (item.get("category") or {}).get("name")
+        or "Unknown",
+        region=technical.get("region") or "Unknown",
+        writable=permission is True
+        and ticket.get("lifecycle_state") == "ACTIVE",
+        problem_type="TECH",
+    )
+    result.pop("resources", None)
+    if not result["writable"]:
+        if ticket.get("lifecycle_state") == "CLOSED":
+            reason = "This ticket is closed."
+        elif permission is False:
+            reason = "Oracle reports that this user does not have write permission for this ticket."
+        elif permission is not True:
+            reason = "Oracle did not return a write-permission decision for this ticket."
+        else:
+            reason = "Oracle did not return an active ticket status. Refresh or check the OCI Console."
+        result["readonly_reason"] = reason
+    result["comments"] = [
+        {
+            "text": r["item"]["comments"],
+            "html": support_comment_html(r["item"]["comments"]),
+            "author": r["item"].get("activity_author") or "Support",
+            "time": r["item"].get("time_updated") or r["item"].get("time_created"),
+        }
+        for r in resources
+        if (r.get("item") or {}).get("type") == "activity" and r["item"].get("comments")
+    ]
+    return result
 
 
 def increase_summary(data, region=None):
@@ -474,15 +558,101 @@ class Gateway:
         return {"deleted": True, "id": key}
 
     def support(self):
-        return self.client(oci.cims.IncidentClient, self.home)
+        client = self.client(oci.cims.IncidentClient, self.home)
+        # These maps are per client; never modify the SDK's global model registry.
+        client.base_client.type_mappings.update(
+            Incident=_SupportIncident, IncidentSummary=_SupportIncidentSummary
+        )
+        return client
 
     def support_args(self):
         if getattr(self, "signer", None) is not None:
             raise ValueError("CIMS support incidents require a local API-key user profile")
         args = {"ocid": self.config["user"], "homeregion": self.home}
-        if os.getenv("OCI_SUPPORT_DOMAIN_ID"):
-            args["domainid"] = os.environ["OCI_SUPPORT_DOMAIN_ID"]
+        domain_id = self.config.get("domain_id") or os.getenv("OCI_SUPPORT_DOMAIN_ID")
+        if domain_id:
+            args["domainid"] = domain_id
         return args
+
+    def support_listing(self):
+        args = self.support_args()
+        return [
+            support_summary(oci.util.to_dict(item))
+            for item in all_pages(
+                self.support().list_incidents,
+                self.tenancy,
+                problem_type="TECH",
+                sort_by="dateUpdated",
+                sort_order="DESC",
+                **args,
+            )
+        ]
+
+    def support_ticket(self, key):
+        response = self.support().get_incident(
+            key, self.tenancy, problemtype="TECH", **self.support_args()
+        )
+        data = oci.util.to_dict(response.data)
+        if data.get("problem_type") not in {None, "TECH"}:
+            raise ValueError("The selected request is not a technical support ticket")
+        return support_summary(data) | {"etag": response.headers.get("etag")}
+
+    def support_options(self):
+        response = self.support().validate_user(problem_type="TECH", **self.support_args())
+        data = oci.util.to_dict(response.data)
+        return {
+            "valid": data.get("is_valid_user") is True,
+            "groups": [
+                {
+                    "id": group["user_group_id"],
+                    "name": group.get("user_group_name") or "Support user group",
+                }
+                for group in data.get("write_permitted_user_group_infos") or []
+                if group.get("user_group_id")
+            ],
+        }
+
+    def create_support_ticket(self, fields):
+        args = self.support_args()
+        m = oci.cims.models
+        # Oracle permits automatic selection when no user group is specified.
+        body = m.CreateIncident(
+            compartment_id=self.tenancy,
+            problem_type="TECH",
+            user_group_id=fields.get("user_group_id") or None,
+            ticket=m.CreateTicketDetails(
+                title=fields["title"],
+                description=fields["description"],
+                severity=fields["severity"],
+            ),
+        )
+        response = self.support().create_incident(
+            body, retry_strategy=oci.retry.NoneRetryStrategy(), **args
+        )
+        return support_summary(oci.util.to_dict(response.data))
+
+    def comment_support_ticket(self, key, message):
+        current = self.support_ticket(key)
+        if not current["writable"]:
+            raise PermissionError("Support ticket is read-only")
+        m = oci.cims.models
+        body = m.UpdateIncident(
+            problem_type="TECH",
+            ticket=m.UpdateTicketDetails(
+                resource=m.UpdateResourceDetails(
+                    item=m.UpdateActivityItemDetails(activity_type="UPDATE", comments=message)
+                )
+            ),
+        )
+        response = self.support().update_incident(
+            key,
+            body,
+            self.tenancy,
+            if_match=current.get("etag"),
+            retry_strategy=oci.retry.NoneRetryStrategy(),
+            **self.support_args(),
+        )
+        return support_summary(oci.util.to_dict(response.data))
 
     def request_listing(self):
         rows, errors = [], []

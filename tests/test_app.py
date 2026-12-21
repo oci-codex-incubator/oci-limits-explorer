@@ -291,3 +291,188 @@ def test_support_metadata_keeps_ambiguous_choices():
     )
     assert len(result) == 2
     assert {v["issue"] for v in result.values()} == {"ad-one", "ad-two"}
+
+
+def support_payload():
+    return {
+        "title": "Synthetic connectivity issue",
+        "description": "<script>synthetic text, never executable</script>",
+        "service": "Compute",
+        "category": "Instance connectivity",
+        "region": "us-ashburn-1",
+        "severity": "MEDIUM",
+        "operation_id": str(uuid4()),
+    }
+
+
+def test_support_demo_create_comment_and_isolation(client, monkeypatch):
+    def forbidden(*args, **kwargs):
+        pytest.fail("Demo support must never construct an OCI support client")
+
+    monkeypatch.setattr(oci.cims, "IncidentClient", forbidden)
+    listing = client.get("/api/support/tickets").json()
+    assert len(listing["items"]) == 3
+    assert "Compute" in listing["catalog"]
+    assert len(client.get("/api/requests").json()) == 2
+    body = support_payload()
+    first = client.post("/api/support/tickets", json=body)
+    assert first.status_code == 200, first.text
+    assert first.json() == client.post("/api/support/tickets", json=body).json()
+    assert len(client.get("/api/support/tickets").json()["items"]) == 4
+    key = first.json()["id"]
+    assert first.json()["description"] == body["description"]
+    comment = {"message": "<img src=x onerror=alert(1)>", "operation_id": str(uuid4())}
+    result = client.post("/api/support/ticket/comment", params={"key": key}, json=comment)
+    assert result.status_code == 200
+    assert (
+        client.post("/api/support/ticket/comment", params={"key": key}, json=comment).json()
+        == result.json()
+    )
+    detail = client.get("/api/support/ticket", params={"key": key}).json()
+    assert len(detail["comments"]) == 1
+    assert detail["comments"][0]["text"] == comment["message"]
+    logs = client.get("/api/logs").text
+    assert body["description"] not in logs
+    assert comment["message"] not in logs
+    reconnect = client.post("/api/connect", json={"profile": "Demo", "mode": "demo"}).json()
+    client.headers["X-Context"] = reconnect["context"]
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if client.get("/api/state").json()["status"] == "ready":
+            break
+        sleep(0.01)
+    assert len(client.get("/api/support/tickets").json()["items"]) == 3
+    assert client.get("/api/support/ticket", params={"key": key}).status_code == 404
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("title", "   "),
+        ("description", " "),
+        ("severity", "INVALID"),
+        ("service", "Unknown"),
+        ("category", "Unknown"),
+        ("region", "Unknown"),
+    ],
+)
+def test_support_validation(client, field, value):
+    body = support_payload() | {field: value}
+    assert client.post("/api/support/tickets", json=body).status_code == 422
+
+
+def test_support_boundaries_and_readonly(client):
+    comment = {"message": "Synthetic follow-up", "operation_id": str(uuid4())}
+    for key in ["demo-tech-2002", "demo-tech-2003"]:
+        assert (
+            client.post(
+                "/api/support/ticket/comment", params={"key": key}, json=comment
+            ).status_code
+            == 403
+        )
+    for method, path, body in [
+        ("get", "/api/support/ticket?key=unknown", None),
+        ("post", "/api/support/ticket/comment?key=unknown", comment),
+    ]:
+        assert client.request(method, path, json=body).status_code == 404
+    assert (
+        client.post(
+            "/api/support/ticket/comment?key=demo-tech-2001", json=comment | {"message": " "}
+        ).status_code
+        == 422
+    )
+    assert (
+        client.post(
+            "/api/support/tickets", json=support_payload(), headers={"X-CSRF-Token": ""}
+        ).status_code
+        == 403
+    )
+    assert client.get("/api/support/tickets", headers={"X-Context": "stale"}).status_code == 409
+    assert (
+        client.post(
+            "/api/support/tickets", json=support_payload(), headers={"X-Context": "stale"}
+        ).status_code
+        == 409
+    )
+
+
+def test_support_resource_principal_rejected(client, monkeypatch):
+    fake = DemoGateway()
+    fake.signer = object()
+    monkeypatch.setattr("oci_limits.app.Gateway", lambda profile: fake)
+    result = client.post("/api/connect", json={"profile": "synthetic", "mode": "live"})
+    client.headers["X-Context"] = result.json()["context"]
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if client.get("/api/state").json()["status"] == "ready":
+            break
+        sleep(0.01)
+    for method, path, body in [
+        ("get", "/api/support/tickets", None),
+        ("get", "/api/support/ticket?key=demo-tech-2001", None),
+        ("post", "/api/support/tickets", support_payload()),
+        (
+            "post",
+            "/api/support/ticket/comment?key=demo-tech-2001",
+            {"message": "Synthetic", "operation_id": str(uuid4())},
+        ),
+    ]:
+        assert client.request(method, path, json=body).status_code == 403
+
+
+def test_support_uncertain_create_not_retried(client, monkeypatch):
+    calls = []
+
+    def uncertain(self, fields):
+        calls.append(fields)
+        raise RuntimeError("Synthetic uncertain failure")
+
+    monkeypatch.setattr(DemoGateway, "create_support_ticket", uncertain)
+    body = support_payload()
+    assert client.post("/api/support/tickets", json=body).status_code == 502
+    assert client.post("/api/support/tickets", json=body).status_code == 409
+    assert len(calls) == 1
+
+
+def test_support_selected_profile_live_routing(client, monkeypatch):
+    selected = []
+
+    class FakeLiveGateway(DemoGateway):
+        def __init__(self, profile):
+            super().__init__()
+            selected.append(profile)
+
+        def support_options(self):
+            return {"valid": True, "groups": [{"id": "test-group", "name": "Test group"}]}
+
+    monkeypatch.setattr("oci_limits.app.Gateway", FakeLiveGateway)
+    result = client.post("/api/connect", json={"profile": "selected-test-profile", "mode": "live"})
+    client.headers["X-Context"] = result.json()["context"]
+    deadline = monotonic() + 3
+    while monotonic() < deadline:
+        if client.get("/api/state").json()["status"] == "ready":
+            break
+        sleep(0.01)
+    assert selected == ["selected-test-profile"]
+    assert client.get("/api/support/tickets").json()["catalog"] == {}
+    assert client.get("/api/support/options").json()["groups"][0]["id"] == "test-group"
+    payload = {
+        "title": "Synthetic live test",
+        "description": "Only mocked support",
+        "severity": "HIGH",
+        "user_group_id": "test-group",
+        "operation_id": str(uuid4()),
+    }
+    created = client.post("/api/support/tickets", json=payload)
+    assert created.status_code == 200, created.text
+    key = created.json()["id"]
+    assert client.post("/api/support/tickets", json=payload).json()["id"] == key
+    assert client.get("/api/support/ticket", params={"key": key}).status_code == 200
+    assert (
+        client.post(
+            "/api/support/ticket/comment",
+            params={"key": key},
+            json={"message": "Mocked follow-up", "operation_id": str(uuid4())},
+        ).status_code
+        == 200
+    )

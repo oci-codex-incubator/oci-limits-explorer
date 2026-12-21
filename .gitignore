@@ -3,6 +3,8 @@
 .env.*
 *.env
 !**/.env.example
+!run/.env.ghcr-publish.example
+!run/.env.ghcr-deploy.example
 .envrc
 .venv/
 .pytest_cache/

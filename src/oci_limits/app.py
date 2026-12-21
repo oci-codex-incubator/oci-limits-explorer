@@ -20,7 +20,7 @@ from starlette.middleware.trustedhost import TrustedHostMiddleware
 from .services.app_logs import buffer as log_buffer
 from .services.app_logs import context as log_context
 from .services.app_logs import event, sensitive_text, set_level
-from .services.demo import DemoGateway
+from .services.demo import SUPPORT_CATALOG, DemoGateway
 from .services.oci_gateway import (
     Gateway,
     QuotaConflict,
@@ -66,6 +66,17 @@ class QuestionAnswer(BaseModel):
 
 class Comment(BaseModel):
     message: str = Field(min_length=1, max_length=10000)
+    operation_id: str = Field(min_length=16, max_length=100)
+
+
+class SupportTicketCreate(BaseModel):
+    title: str = Field(min_length=1, max_length=255)
+    description: str = Field(min_length=1, max_length=10000)
+    service: str = ""
+    category: str = ""
+    region: str = ""
+    user_group_id: str = Field(default="", max_length=255)
+    severity: Literal["LOW", "MEDIUM", "HIGH", "HIGHEST"] = "MEDIUM"
     operation_id: str = Field(min_length=16, max_length=100)
 
 
@@ -423,6 +434,10 @@ def create_app():
             bodies = (args[2], *(answer for _, answer in args[3]))
         elif operation == "comment":
             bodies = (args[1],)
+        elif operation == "create_support_ticket":
+            bodies = (args[0]["title"], args[0]["description"])
+        elif operation == "comment_support_ticket":
+            bodies = (args[1],)
         elif operation == "update_quota":
             bodies = tuple(args[1])
         elif operation == "create_quota":
@@ -636,6 +651,89 @@ def create_app():
             raise
         ws.operations[operation_id] = {"result": result}
         return result
+
+    def support_workspace(request):
+        ws = workspace(request)
+        if ws.data.get("mode") != "demo" and getattr(ws.gateway, "signer", None) is not None:
+            raise HTTPException(
+                403,
+                "Technical support requires a local OCI API-key user profile. Resource Principal authentication is not supported.",
+            )
+        return ws
+
+    @app.get("/api/support/tickets")
+    def support_tickets(request: Request):
+        ws = support_workspace(request)
+        with ws.write_lock:
+            support_workspace(request)
+            return {
+                "items": invoke(ws.gateway.support_listing),
+                "catalog": SUPPORT_CATALOG if ws.data.get("mode") == "demo" else {},
+            }
+
+    @app.get("/api/support/options")
+    def support_options(request: Request):
+        ws = support_workspace(request)
+        with ws.write_lock:
+            support_workspace(request)
+            return (
+                {"valid": True, "groups": []}
+                if ws.data.get("mode") == "demo"
+                else invoke(ws.gateway.support_options)
+            )
+
+    @app.get("/api/support/ticket")
+    def support_ticket(request: Request, key: str):
+        ws = support_workspace(request)
+        with ws.write_lock:
+            support_workspace(request)
+            return find_support_ticket(ws, key)
+
+    def find_support_ticket(ws, key):
+        try:
+            return (
+                ws.gateway.support_ticket(key)
+                if ws.data.get("mode") == "demo"
+                else invoke(ws.gateway.support_ticket, key)
+            )
+        except KeyError:
+            raise HTTPException(404, "Support ticket not found.") from None
+
+    @app.post("/api/support/tickets")
+    def create_support_ticket(body: SupportTicketCreate, request: Request):
+        ws = support_workspace(request)
+        with ws.write_lock:
+            support_workspace(request)
+            fields = {k: v.strip() for k, v in body.model_dump(exclude={"operation_id"}).items()}
+            if not fields["title"] or not fields["description"]:
+                raise HTTPException(422, "Enter a title and description.")
+            if ws.data.get("mode") == "demo" and (
+                fields["category"] not in SUPPORT_CATALOG.get(fields["service"], [])
+                or fields["region"] not in ws.gateway.regions
+            ):
+                raise HTTPException(
+                    422,
+                    "Enter a title and description and choose a demo service, category, and region.",
+                )
+            return write_once(
+                ws,
+                "support-create:" + body.operation_id,
+                lambda: invoke(ws.gateway.create_support_ticket, fields),
+            )
+
+    @app.post("/api/support/ticket/comment")
+    def comment_support_ticket(body: Comment, request: Request, key: str):
+        ws = support_workspace(request)
+        with ws.write_lock:
+            support_workspace(request)
+            find_support_ticket(ws, key)
+            if not body.message.strip():
+                raise HTTPException(422, "Enter a comment.")
+            return write_once(
+                ws,
+                "support-comment:" + body.operation_id,
+                lambda: invoke(ws.gateway.comment_support_ticket, key, body.message.strip()),
+            )
 
     @app.post("/api/requests")
     def increase(body: Increase, request: Request):

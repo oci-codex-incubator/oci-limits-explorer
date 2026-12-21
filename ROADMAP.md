@@ -8,6 +8,9 @@ This file records completed work. Open tasks and future work live in [TODO.md](T
 - [x] API-key profile selection, isolated in-memory workspaces, and synthetic demo.
 - [x] Service-limit discovery, progressive scanning, on-demand availability, and tenancy-root quota viewing/editing.
 - [x] CIMS LIMIT incident list/details and comments where writable.
+- [x] Technical Support tickets: list/details, reviewed creation, comments on active writable tickets, and isolated synthetic Demo workflows.
+- [x] Profile-specific CIMS identity-domain context with a process-wide fallback.
+- [x] Quota listing across accessible compartments, creation in a selected compartment, and confirmed deletion with ETag checks.
 - [x] Limits Increase API request list/details/create/withdraw flows, OCI questionnaires, idempotency, and request-region routing.
 - [x] CSRF/origin protections, bounded/redacted logs, pagination, partial-failure handling, and stale-scan protection.
 

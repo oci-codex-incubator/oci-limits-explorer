@@ -8,7 +8,6 @@ Current scope is a first-pass application for local use or a private OCI Contain
 - [ ] Validate minimum IAM grants for modern request listing, details, creation, and withdrawal with restricted non-admin identities; document read and write access separately.
 - [ ] Validate discovery, usage, and quota grants with restricted groups and root/child policy scopes.
 - [ ] Improve duplicate detection across modern and legacy requests when modern listings omit resource-item details.
-- [ ] Configure CIMS identity-domain context per profile instead of process-wide.
 - [ ] Evaluate compartment-scoped modern request listings and controls.
 - [ ] Evaluate session-token authentication and broader subscription/multicloud limit coverage.
 
@@ -32,7 +31,6 @@ Current scope is a first-pass application for local use or a private OCI Contain
 - [ ] Benchmark larger service catalogs and scans; evaluate configurable concurrency and throttling.
 - [ ] Expand browser, accessibility, responsive-layout, and escaping coverage.
 - [ ] Evaluate CSV export, saved views, history/snapshots, and optional persistent caching with freshness rules.
-- [ ] Consider quota deletion as a separately reviewed and safeguarded workflow.
 - [ ] Resolve the upstream Starlette/HTTPX test-client deprecation warning when compatible dependencies are available.
 
 ## Completed milestones

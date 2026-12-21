@@ -5,6 +5,7 @@ const displayStatus = s => s==='CANCELED'?'WITHDRAWN':s;
 const fmt = v => v == null ? '—' : Number(v).toLocaleString();
 let csrf='', context='', view='explorer', state={rows:[],regions:[],completed:[],compartments:[]}, page=0, timer, drawerEpoch=0;
 let resourcePrincipal=false;
+let supportTickets=[], supportCatalog={};
 let tickets=[], policies=[], listErrors=[], listLoading=false, listError='', listEpoch=0, listPending=false;
 let pollEpoch=0, scanChanging=false;
 let servicesPrompted='', logsTimer, logsEpoch=0, logCursor=0, logGeneration=null, logEntries=[];
@@ -59,9 +60,9 @@ function updateRequestRegions() {
   select.innerHTML=optionList(regions.map(region=>({id:region,name:region})),selected,'All regions');
 }
 async function connect() {
-  pollEpoch++; clearTimeout(timer); closeDrawer(); context=''; listEpoch++; tickets=[]; policies=[]; listError=''; listLoading=false; listPending=view!=='explorer'; notice(); page=0;
+  pollEpoch++; clearTimeout(timer); closeDrawer(); context=''; listEpoch++; tickets=[]; policies=[]; supportTickets=[]; supportCatalog={}; listError=''; listLoading=false; listPending=view!=='explorer'; notice(); page=0;
   $('#connect').disabled=true;$('#request-scope').textContent='';
-  const profile=resourcePrincipal?'':$('#profile').value, demo=!resourcePrincipal&&profile==='__demo__';
+  const profile=$('#profile').value, demo=profile==='__demo__';
   const preference=loadServicePreference(profile); servicesPrompted='';
   state={rows:[],regions:[],completed:[],compartments:[],status:'connecting',mode:demo?'demo':'live'};
   render();
@@ -93,13 +94,16 @@ function render() {
   const demo=state.mode==='demo';
   $('#demo-banner').hidden=!demo; $('#mode-badge').textContent=demo?'Demo mode':state.profile?(resourcePrincipal?'Resource principal':'OCI profile'):'Not connected';
   $('#mode-badge').className=`badge ${demo?'demo':'live'}`;
-  $('#tenant-display').hidden=!resourcePrincipal;
+  $('#tenant-display').hidden=!resourcePrincipal||demo;
   $('#tenant-display').textContent=state.tenancy_name?`Tenancy · ${state.tenancy_name}`:'Tenancy · connecting';
   $('#stat-limits').textContent=fmt(state.rows.length);
   $('#stat-services').textContent=fmt(new Set(state.rows.map(r=>r.service)).size);
   $('#stat-regions').textContent=`${state.completed?.length||0} / ${state.regions?.length||0}`;
   $('#stat-progress').textContent=state.status==='loading'?'Discovering in the background…':state.status==='connecting'?'Validating your profile…':state.status==='discovering'?'Discovering service names…':'Subscribed regions';
   $('#load-status').textContent=({ready:'● Selected scan complete',discovering:'◌ Discovering services…',choosing:'Choose services to load',canceled:'◐ Scan stopped',partial:'◐ Partial results',loading:'◌ Loading catalog…',connecting:'◌ Connecting…',error:'Connection needs attention',disconnected:'Choose a workspace'})[state.status]||'Choose a workspace';
+  if(view==='support')$('#load-status').textContent=demo?'● Demo support preview':`● Technical support · ${state.profile||'Selected profile'}`;
+  $('#footnote').textContent=view==='support'?(demo?'Demo tickets and comments stay in memory. Nothing is sent to Oracle.':'Technical tickets visible to the connected OCI user. Support user-group permissions apply.'):'Service limits are set by Oracle. Compartment quotas are set by your team.';
+  $('#choose-profile').textContent=resourcePrincipal?'Return to live workspace':'Connect your profile ↗';
   $('#request-count').textContent=tickets.length?String(tickets.filter(t=>['ACTIVE','IN_PROGRESS','ACCEPTED'].includes(t.status)).length):'';
   const errors=[...(state.errors||[]),...listErrors];
   $('#coverage').hidden=!errors.length; $('#coverage-title').textContent=`${errors.length} area${errors.length===1?'':'s'} need attention · results may be incomplete`;
@@ -111,13 +115,16 @@ function render() {
   $('#refresh').disabled=scanChanging;
   $('#quota-docs').hidden=view!=='quotas';
   $('#new-quota').hidden=view!=='quotas';
+  $('#new-support').hidden=view!=='support'||(resourcePrincipal&&!demo);
+  $('#new-support').textContent=demo?'Create demo ticket':'Create support ticket';
+  $('#new-support').disabled=!context||['connecting','disconnected','error'].includes(state.status)||(demo&&!Object.keys(supportCatalog).length);
+  $('#support-filters').hidden=view!=='support';
   $('#configure-services').hidden=view!=='explorer';
   $('#cancel-scan').hidden=view!=='explorer'||state.status!=='loading';
   $('#request-scope').hidden=view!=='requests';
-  $('#cancel-scan').hidden=state.status!=='loading';
   const totalServices=state.services?.length||0;
   const chosen=state.selected_services==null?totalServices:state.selected_services.length;
-  $('#selection-summary').hidden=!totalServices;
+  $('#selection-summary').hidden=view!=='explorer'||!totalServices;
   const regionScope=state.scan_all_regions?'all subscribed regions':'home region only';
   $('#selection-summary').textContent=`Loading scope: ${chosen} of ${totalServices} services selected · ${regionScope}. Change this with Services to load.`;
   if(view==='explorer') renderExplorer(); else renderList();
@@ -132,11 +139,11 @@ function renderExplorer() {
   $('#previous-page').onclick=()=>{page--;render();}; $('#next-page').onclick=()=>{page++;render();};
 }
 function setView(next) {
-  closeDrawer(); view=next; page=0; $('#search').value=''; listErrors=[];
+  closeDrawer(); listEpoch++; listLoading=false; listError=''; view=next; page=0; $('#search').value=''; listErrors=[];
   document.querySelectorAll('.nav').forEach(n=>n.classList.toggle('active',n.dataset.view===view));
-  const labels={explorer:['Limits explorer',''],requests:['Increase requests',''],quotas:['Quota policies','Create a policy or open one to review its statements, meaning, and scope.']};
-  $('#title').textContent=$('#breadcrumb').textContent=labels[view][0]; $('#subtitle').textContent=labels[view][1];
-  $('#search').placeholder=view==='explorer'?'Search resources, services, or limit names…':view==='requests'?'Search request number, title, or status…':'Search policy names and compartments…';
+  const labels={support:['Support tickets','Browse technical support requests for the connected workspace.'],explorer:['Limits explorer',''],requests:['Increase requests',''],quotas:['Quota policies','Create a policy or open one to review its statements, meaning, and scope.']};
+  $('#title').textContent=$('#breadcrumb').textContent=labels[view][0]; $('#subtitle').textContent=labels[view][1]; $('#subtitle').hidden=!labels[view][1];
+  $('#search').placeholder=view==='support'?'Search ticket number, title, or service…':view==='explorer'?'Search resources, services, or limit names…':view==='requests'?'Search request number, title, or status…':'Search policy names and compartments…';
   listPending=false; render(); if(view!=='explorer') loadList();
 }
 async function loadList() {
@@ -145,12 +152,14 @@ async function loadList() {
   listPending=false;
   const epoch=++listEpoch, requestedView=view; listLoading=true; listError=''; render();
   try {
-    if(view==='requests') { const data=await api('requests?include_diagnostics=true'); if(epoch===listEpoch){tickets=data.items;listErrors=data.errors;if(data.all_sources_failed)listError=data.errors.join(' · ');$('#request-scope').textContent=data.scope;} }
+    if(view==='support') { const data=await api('support/tickets'); if(epoch===listEpoch){supportTickets=data.items;supportCatalog=data.catalog;} }
+    else if(view==='requests') { const data=await api('requests?include_diagnostics=true'); if(epoch===listEpoch){tickets=data.items;listErrors=data.errors;if(data.all_sources_failed)listError=data.errors.join(' · ');$('#request-scope').textContent=data.scope;} }
     else if(view==='quotas') { const scope=loadQuotaScope(state.mode==='demo'?'__demo__':state.profile); const data=await api(`quotas?scope=${scope}`); if(epoch===listEpoch){policies=data.items;listErrors=data.errors;} }
   }catch(e){ if(epoch===listEpoch) listError=e.message; }
   finally{if(epoch===listEpoch){listLoading=false;if(view===requestedView)render();}}
 }
 function renderList() {
+  if(view==='support'){renderSupportList();return;}
   if(listLoading || listPending){$('#content').innerHTML='<div class="loading">Loading your workspace…</div>';return;}
   if(listError){$('#content').innerHTML=empty('This view needs attention',listError)+'<div class="list-retry"><button class="button secondary show-logs">View application logs</button><button id="retry-list" class="button secondary">Retry loading</button></div>'; $('#retry-list').onclick=loadList;$('#result-count').textContent='Could not load';return;}
   const selectedRegion=view==='requests'?$('#request-region').value:'';
@@ -371,22 +380,89 @@ function createQuotaPolicy() {
     catch(error){if(epoch!==drawerEpoch)return;$('#create-quota-error').innerHTML=errorMarkup(error);button.disabled=false;}
   };
 }
+function supportTime(value) {
+  if(!value)return 'Unknown';
+  const date=new Date(typeof value==='number'&&value<1e12?value*1000:value);
+  return Number.isNaN(date.getTime())?'Unknown':date.toLocaleString();
+}
+function renderSupportList() {
+  $('#result-count').textContent='Support tickets';
+  if(resourcePrincipal&&state.mode!=='demo') {
+    $('#content').innerHTML=empty('Connect a local OCI user profile','Technical support requires an API-key user profile and an Oracle support account. Resource Principal authentication cannot act as a support user. You can still explore the Demo workspace.')+'<div class="list-retry"><button id="support-demo" class="button">Switch to Demo workspace</button></div>';
+    return;
+  }
+  if(listLoading||listPending){$('#content').innerHTML='<div class="loading">Loading support tickets…</div>';return;}
+  if(listError){$('#content').innerHTML=empty('Could not load support tickets',listError)+'<div class="list-retry"><button id="retry-support" class="button secondary">Retry loading</button></div>';$('#retry-support').onclick=loadList;return;}
+  const selected=$('#support-status').value;
+  const items=supportTickets.filter(t=>(!selected||t.status===selected)&&searchMatch(`${t.number} ${t.title} ${t.service} ${t.description} ${t.status}`));
+  $('#result-count').textContent=`${items.length} ${state.mode==='demo'?'demo ':''}technical tickets`;
+  $('#content').innerHTML=items.length?items.map(t=>`<article class="request-card"><div><div class="request-meta"><span class="code-name">${esc(t.number)}</span><span class="source-label">${state.mode==='demo'?'Demo':esc(state.profile)} · ${esc(t.service)}</span><span class="pill ${t.status==='CLOSED'?'closed':''}">${esc(t.status)}</span><span class="pill">${esc(t.severity)}</span></div><h3><button class="resource-button" data-support="${esc(t.id)}">${esc(t.title)}</button></h3><p>${esc(t.description.slice(0,130))}</p><small class="muted">${esc(t.region)} · Updated ${esc(supportTime(t.updated))}${t.writable?'':' · Read-only'}</small></div><button class="row-action" data-support="${esc(t.id)}">View ticket →</button></article>`).join(''):empty(state.mode==='demo'?'No matching demo tickets':'No visible technical tickets','Clear your search or status filter, or create a ticket. Live visibility depends on your Oracle support user groups.');
+}
+async function showSupportTicket(id) {
+  const epoch=openDrawer(state.mode==='demo'?'DEMO TECHNICAL SUPPORT':'TECHNICAL SUPPORT','<h2 id="drawer-title">Loading ticket…</h2>');
+  try {
+    const ticket=await api(`support/ticket?key=${encodeURIComponent(id)}`);
+    if(epoch!==drawerEpoch)return;
+    $('#drawer-body').innerHTML=`<span class="pill">${esc(ticket.status)}</span><h2 id="drawer-title">${esc(ticket.title)}</h2><p class="detail-name">${esc(ticket.number)} · ${state.mode==='demo'?'Demo ticket':esc(state.profile)}</p><div class="detail-grid"><div><small>Service / category</small><strong>${esc(ticket.service === "Unknown" ? "Not returned by OCI" : ticket.service)}</strong><span class="scope-label">${esc(ticket.category === "Unknown" ? "Not returned by OCI" : ticket.category)}</span></div><div><small>Severity</small><strong>${esc(ticket.severity)}</strong></div><div><small>Affected region</small><strong>${esc(ticket.region === "Unknown" ? "Not returned by OCI" : ticket.region)}</strong></div><div><small>Last updated</small><strong>${esc(supportTime(ticket.updated))}</strong></div></div><h3>Description</h3><div class="pre">${esc(ticket.description)}</div><h3>Activity</h3>${ticket.comments.length?ticket.comments.map(c=>`<div class="comment"><small>${esc(c.author)} · ${esc(supportTime(c.time))}</small><div class="pre">${c.html ?? esc(c.text)}</div></div>`).join(''):'<p class="muted">No activity yet.</p>'}${ticket.writable?`<form id="support-comment-form"><label class="field"><span>${state.mode==='demo'?'Add a demo comment':'Add a comment'}</span><textarea id="support-comment" required maxlength="10000"></textarea></label><div id="support-comment-error"></div><button class="button" id="support-comment-submit">${state.mode==='demo'?'Post demo comment':'Post comment to Oracle'}</button></form>`:`<div class="callout">${esc(ticket.readonly_reason || "This ticket is read-only. Oracle has not confirmed write permission for this ticket.")}</div>`}<p class="form-footer">${state.mode==='demo'?'Simulated activity stays in this Demo workspace. Nothing is sent to Oracle.':`Comments are sent to Oracle using profile ${esc(state.profile)}.`}</p>`;
+    if(!ticket.writable)return;
+    let operationId=null;
+    $('#support-comment-form').onsubmit=async event=>{
+      event.preventDefault();const message=$('#support-comment').value.trim();if(!message)return;
+      const button=$('#support-comment-submit');button.disabled=true;operationId??=crypto.randomUUID();
+      try{await api(`support/ticket/comment?key=${encodeURIComponent(id)}`,{method:'POST',body:JSON.stringify({message,operation_id:operationId})});if(epoch!==drawerEpoch)return;toast(state.mode==='demo'?'Demo comment posted':'Comment posted to Oracle');await showSupportTicket(id);loadList();}
+      catch(error){if(epoch!==drawerEpoch)return;$('#support-comment-error').innerHTML=errorMarkup(error);button.disabled=false;}
+    };
+  }catch(error){if(epoch===drawerEpoch)$('#drawer-body').innerHTML='<h2 id="drawer-title">Could not load ticket</h2>'+errorMarkup(error);}
+}
+async function createSupportTicket() {
+  const demo=state.mode==='demo', profile=state.profile;
+  const choices=values=>optionList(values.map(v=>({id:v,name:v})));
+  const epoch=openDrawer(demo?'CREATE DEMO TECHNICAL TICKET':'CREATE TECHNICAL SUPPORT TICKET','<h2 id="drawer-title">Loading support options…</h2>');
+  let groups=[], optionsWarning='';
+  if(!demo){
+    try{const options=await api('support/options');if(epoch!==drawerEpoch)return;groups=options.groups;
+      if(!options.valid)optionsWarning='Oracle has not confirmed this user’s support registration. Review your support account setup before submitting.';
+    }catch(error){if(epoch!==drawerEpoch)return;optionsWarning=error.message+' Oracle can select an authorized support group automatically when none is specified.';}
+  }
+  if(epoch!==drawerEpoch)return;
+  const label=demo?'Create demo ticket':'Create support ticket';
+  $('#drawer-body').innerHTML=`<h2 id="drawer-title">${label}</h2><div class="callout">${demo?'Synthetic technical support preview. Nothing is sent to Oracle. Service categories are sample choices.':`This opens a real technical support request using profile <strong>${esc(profile)}</strong>. Describe the affected OCI service, region, impact, and troubleshooting steps.`}</div>${optionsWarning?`<div class="callout warning">${esc(optionsWarning)}</div>`:''}<form id="support-create-form"><label class="field"><span>Title</span><input id="support-title" required maxlength="255"></label>${demo?`<label class="field"><span>Service</span><select id="support-service" required>${choices(Object.keys(supportCatalog))}</select></label><label class="field"><span>Category</span><select id="support-category" required></select></label><label class="field"><span>Affected region</span><select id="support-region" required>${choices(state.regions||[])}</select></label>`:`<label class="field"><span>Support user group</span><select id="support-user-group">${optionList(groups,'','Let Oracle select an authorized group')}</select></label>`}<label class="field"><span>Severity</span><select id="support-severity">${optionList(['LOW','MEDIUM','HIGH','HIGHEST'].map(v=>({id:v,name:v})),'MEDIUM')}</select></label><label class="field"><span>Description</span><textarea id="support-description" required maxlength="10000" placeholder="Describe the service and region, issue, impact, and steps already tried…"></textarea></label><div id="support-review"></div><div id="support-create-error"></div><button class="button" id="support-create-submit">Review ${demo?'demo ':''}ticket</button></form>`;
+  const form=$('#support-create-form'), button=$('#support-create-submit');
+  let reviewed=null;
+  if(demo){const categories=()=>{$('#support-category').innerHTML=choices(supportCatalog[$('#support-service').value]||[]);};categories();$('#support-service').onchange=categories;}
+  const reset=()=>{reviewed=null;$('#support-review').innerHTML='';button.textContent=`Review ${demo?'demo ':''}ticket`;};
+  form.addEventListener('input',reset);form.addEventListener('change',reset);
+  form.onsubmit=async event=>{
+    event.preventDefault();
+    const fields=demo?['title','service','category','region','severity','description']:['title','severity','description'];
+    const payload=Object.fromEntries(fields.map(k=>[k,$('#support-'+k).value.trim()]));
+    if(Object.values(payload).some(v=>!v)){$('#support-create-error').innerHTML='<div class="error" role="alert">Complete all ticket fields.</div>';return;}
+    if(!demo)payload.user_group_id=$('#support-user-group').value;
+    if(!reviewed){reviewed={...payload,operation_id:crypto.randomUUID()};$('#support-review').innerHTML=`<div class="quota-review"><h3>Review ${demo?'demo ':''}ticket</h3><strong>${esc(payload.title)}</strong><p>${demo?`${esc(payload.service)} / ${esc(payload.category)} · ${esc(payload.region)}`:`Profile: ${esc(profile)} · Group: ${esc(groups.find(g=>g.id===payload.user_group_id)?.name||'Oracle automatic selection')}`} · ${esc(payload.severity)}</p><div class="pre">${esc(payload.description)}</div><p>${demo?'This creates a synthetic ticket in memory.':'Submitting sends this request to Oracle Support.'}</p></div>`;button.textContent=demo?'Create demo ticket':'Submit ticket to Oracle';return;}
+    button.disabled=true;
+    try{const ticket=await api('support/tickets',{method:'POST',body:JSON.stringify(reviewed)});if(epoch!==drawerEpoch)return;supportTickets=[ticket,...supportTickets];$('#search').value='';$('#support-status').value='';render();toast(demo?'Demo ticket created':'Support ticket submitted to Oracle');await showSupportTicket(ticket.id);loadList();}
+    catch(error){if(epoch!==drawerEpoch)return;$('#support-create-error').innerHTML=errorMarkup(error);button.disabled=false;}
+  };
+}
+
 $('#connect').onclick=connect;
 $('#refresh').onclick=()=>view==='explorer'?refreshScan():loadList();
 $('#configure-services').onclick=configureServices;
 $('#cancel-scan').onclick=async()=>{pollEpoch++;clearTimeout(timer);try{await api('scan/cancel',{method:'POST'});await poll();}catch(e){notice(e.message);}};
 $('#start-demo').onclick=()=>{if(resourcePrincipal)return;$('#profile').value='__demo__';connect();};
-$('#choose-profile').onclick=()=>{$('#profile').focus();toast('Select an OCI profile above, then Connect. Profiles come from your local OCI config.');};
+$('#choose-profile').onclick=()=>{if(resourcePrincipal){$('#profile').value='';connect();return;}$('#profile').focus();toast('Select an OCI profile above, then Connect. Profiles come from your local OCI config.');};
 $('#close-drawer').onclick=closeDrawer;
 $('#new-quota').onclick=createQuotaPolicy;
+$('#new-support').onclick=createSupportTicket;
+$('#support-status').onchange=render;
 $('#drawer').addEventListener('cancel',()=>drawerEpoch++);
 $('#search').oninput=()=>{page=0;render();};
 for(const id of ['region','service','eligibility']) $('#'+id).onchange=()=>{page=0;render();};
 $('#request-region').onchange=()=>{page=0;render();};
 document.querySelectorAll('.nav').forEach(n=>n.onclick=()=>setView(n.dataset.view));
-$('#content').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.detail)detail(b.dataset.detail);if(b.dataset.increase)increase(b.dataset.increase);if(b.dataset.request)showRequest(b.dataset.request);if(b.dataset.quota)showQuota(b.dataset.quota);};
+$('#content').onclick=e=>{const b=e.target.closest('button');if(!b)return;if(b.dataset.support)showSupportTicket(b.dataset.support);if(b.id==='support-demo'){$('#profile').value='__demo__';connect();}if(b.dataset.detail)detail(b.dataset.detail);if(b.dataset.increase)increase(b.dataset.increase);if(b.dataset.request)showRequest(b.dataset.request);if(b.dataset.quota)showQuota(b.dataset.quota);};
 document.addEventListener('keydown',e=>{if(e.key==='/'&&!['INPUT','TEXTAREA','SELECT'].includes(document.activeElement.tagName)&&!$('#drawer').open){e.preventDefault();$('#search').focus();}});
-(async()=>{try{const data=await api('session');csrf=data.csrf;resourcePrincipal=data.resource_principal;$('#app-version').textContent=data.version||'dev';$('#workspace-label').textContent=resourcePrincipal?'Container workspace':'Local workspace';$('#profile').hidden=resourcePrincipal;$('#connect').hidden=resourcePrincipal;$('#profile').innerHTML='<option value="__demo__">Demo workspace</option>'+data.profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');if(data.profile_error)notice(data.profile_error); const existing=await api('state'); if(existing.context){context=existing.context;state=existing;$('#profile').value=state.mode==='demo'?'__demo__':state.profile;await poll();}else{if(!resourcePrincipal)$('#profile').value='__demo__';await connect();}}catch(e){notice(e.message);}})();
+(async()=>{try{const data=await api('session');csrf=data.csrf;resourcePrincipal=data.resource_principal;$('#app-version').textContent=data.version||'dev';$('#workspace-label').textContent=resourcePrincipal?'Container workspace':'Local workspace';$('#profile').hidden=resourcePrincipal;$('#connect').hidden=resourcePrincipal;$('#profile').innerHTML='<option value="__demo__">Demo workspace</option>'+data.profiles.map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join('');if(data.profile_error)notice(data.profile_error); const existing=await api('state'); if(existing.context){context=existing.context;state=existing;$('#profile').value=state.mode==='demo'?'__demo__':state.profile;await poll();}else{$('#profile').value=resourcePrincipal?'':'__demo__';await connect();}}catch(e){notice(e.message);}})();
 
 function preferenceKey(profile) {return `oci-limits.services.v1.${profile}`;}
 function regionPreferenceKey(profile) {return `oci-limits.all-regions.v1.${profile}`;}

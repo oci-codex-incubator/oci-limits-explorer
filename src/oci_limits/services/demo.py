@@ -8,6 +8,12 @@ from uuid import uuid4
 from .oci_gateway import QuotaConflict
 from .service_catalog import service_entry
 
+SUPPORT_CATALOG = {
+    "Compute": ["Instance connectivity", "Instance performance"],
+    "Networking": ["VCN connectivity", "Load balancer"],
+    "Database": ["Database connectivity", "Database performance"],
+}
+
 
 def now():
     return datetime.now(UTC).isoformat()
@@ -24,6 +30,61 @@ class DemoGateway:
     discovery_error = None
 
     def __init__(self):
+        self.support_tickets = [
+            {
+                "id": f"demo-tech-{index}",
+                "number": f"DEMO-TECH-{index}",
+                "title": title,
+                "description": description,
+                "service": service,
+                "category": SUPPORT_CATALOG[service][0],
+                "region": region,
+                "severity": severity,
+                "status": status,
+                "updated": now(),
+                "writable": writable,
+                "problem_type": "TECH",
+                "comments": [
+                    {
+                        "text": "We are investigating the reported issue.",
+                        "author": "Oracle Support (demo)",
+                        "time": now(),
+                    }
+                ],
+            }
+            for index, title, description, service, region, severity, status, writable in [
+                (
+                    2001,
+                    "Application instance intermittently unreachable",
+                    "Connections to the demo application time out during peak traffic.",
+                    "Compute",
+                    "us-ashburn-1",
+                    "HIGH",
+                    "ACTIVE",
+                    True,
+                ),
+                (
+                    2002,
+                    "Private subnet connectivity investigation",
+                    "Reviewing connectivity between two synthetic private subnets.",
+                    "Networking",
+                    "us-phoenix-1",
+                    "MEDIUM",
+                    "ACTIVE",
+                    False,
+                ),
+                (
+                    2003,
+                    "Database connection issue resolved",
+                    "The demo database connection issue has been resolved.",
+                    "Database",
+                    "eu-frankfurt-1",
+                    "LOW",
+                    "CLOSED",
+                    False,
+                ),
+            ]
+        ]
         self.tickets = [
             {
                 "id": "demo-sr-1042",
@@ -67,6 +128,40 @@ class DemoGateway:
             ],
         }
         self.created_policies = []
+
+    def support_listing(self):
+        return deepcopy(self.support_tickets)
+
+    def support_ticket(self, key):
+        ticket = next((t for t in self.support_tickets if t["id"] == key), None)
+        if ticket is None:
+            raise KeyError("Demo support ticket not found")
+        return deepcopy(ticket)
+
+    def create_support_ticket(self, fields):
+        ticket = {
+            **fields,
+            "id": "demo-tech-" + str(uuid4()),
+            "number": f"DEMO-TECH-{2001 + len(self.support_tickets)}",
+            "problem_type": "TECH",
+            "status": "ACTIVE",
+            "writable": True,
+            "updated": now(),
+            "comments": [],
+        }
+        self.support_tickets.insert(0, ticket)
+        return deepcopy(ticket)
+
+    def comment_support_ticket(self, key, message):
+        self.support_ticket(key)
+        ticket = next(t for t in self.support_tickets if t["id"] == key)
+        if not ticket["writable"]:
+            raise PermissionError("Support ticket is read-only")
+        ticket["updated"] = now()
+        ticket["comments"].append(
+            {"text": message, "author": "You (demo)", "time": ticket["updated"]}
+        )
+        return deepcopy(ticket)
 
     def discover_services(self, publish, canceled):
         services = [

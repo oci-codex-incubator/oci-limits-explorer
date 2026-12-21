@@ -1,3 +1,4 @@
+import json
 from types import SimpleNamespace
 from unittest.mock import ANY, Mock
 
@@ -636,3 +637,213 @@ def test_regional_listing_preserves_endpoint_and_partial_failures():
     assert not listing["all_sources_failed"]
     with pytest.raises(ValueError):
         g.request("limits-increase:unknown-region:regional-id")
+
+
+def technical_incident(**overrides):
+    return {
+        "key": "synthetic-tech",
+        "problem_type": "TECH",
+        "is_write_permitted": True,
+        "ticket": {
+            "title": "Synthetic incident",
+            "ticket_number": "TEST-1",
+            "description": "Synthetic description",
+            "severity": "HIGH",
+            "lifecycle_state": "ACTIVE",
+            "time_updated": 1793280000000,
+            "resource_list": [
+                {
+                    "region": "us-phoenix-1",
+                    "item": {
+                        "type": "tech",
+                        "name": "Compute",
+                        "sub_category": {"name": "Connectivity"},
+                    },
+                },
+                {
+                    "item": {
+                        "type": "activity",
+                        "comments": "Synthetic activity",
+                        "activity_author": "Support",
+                        "time_created": 1793280000000,
+                    }
+                },
+            ],
+        },
+        "contact_list": {"private": "not-for-browser"},
+        **overrides,
+    }
+
+
+def test_live_support_listing_profile_identity_pagination_and_redaction():
+    g = gateway()
+    g.config["domain_id"] = "synthetic-domain"
+    c = Mock()
+    c.list_incidents.side_effect = [
+        oci.response.Response(200, {"opc-next-page": "next"}, [technical_incident()], None),
+        oci.response.Response(200, {}, [], None),
+    ]
+    g.support = Mock(return_value=c)
+    items = g.support_listing()
+    assert items[0]["service"] == "Compute"
+    assert items[0]["region"] == "us-phoenix-1"
+    assert items[0]["comments"][0]["time"] == 1793280000000
+    assert "not-for-browser" not in str(items)
+    for call in c.list_incidents.call_args_list:
+        assert call.args == (g.tenancy,)
+        assert call.kwargs["problem_type"] == "TECH"
+        assert call.kwargs["ocid"] == "synthetic-user"
+        assert call.kwargs["homeregion"] == g.home
+        assert call.kwargs["domainid"] == "synthetic-domain"
+    assert c.list_incidents.call_args.kwargs["page"] == "next"
+
+
+def test_live_support_create_sdk_body_and_comment_no_retry():
+    g = gateway()
+    c = Mock()
+    c.create_incident.return_value = oci.response.Response(200, {}, technical_incident(), None)
+    c.get_incident.return_value = oci.response.Response(
+        200, {"etag": "test-etag"}, technical_incident(), None
+    )
+    c.update_incident.return_value = oci.response.Response(200, {}, technical_incident(), None)
+    g.support = Mock(return_value=c)
+    assert (
+        g.create_support_ticket(
+            {
+                "title": "Test",
+                "description": "Mock only",
+                "severity": "HIGH",
+                "user_group_id": "test-group",
+            }
+        )["id"]
+        == "synthetic-tech"
+    )
+    body = c.create_incident.call_args.args[0]
+    assert isinstance(body, oci.cims.models.CreateIncident)
+    assert body.problem_type == "TECH"
+    assert body.compartment_id == g.tenancy
+    assert body.user_group_id == "test-group"
+    assert body.ticket.title == "Test"
+    assert body.ticket.description == "Mock only"
+    assert body.ticket.severity == "HIGH"
+    assert isinstance(
+        c.create_incident.call_args.kwargs["retry_strategy"], oci.retry.NoneRetryStrategy
+    )
+    assert c.create_incident.call_args.kwargs["ocid"] == "synthetic-user"
+    g.comment_support_ticket("synthetic-tech", "Mock comment")
+    call = c.update_incident.call_args
+    assert call.args[1].problem_type == "TECH"
+    assert call.args[1].ticket.resource.item.comments == "Mock comment"
+    assert call.kwargs["if_match"] == "test-etag"
+    assert isinstance(call.kwargs["retry_strategy"], oci.retry.NoneRetryStrategy)
+    assert c.get_incident.call_args.kwargs["problemtype"] == "TECH"
+
+
+def test_live_support_unknown_write_permission_is_readonly():
+    g = gateway()
+    c = Mock()
+    c.get_incident.return_value = oci.response.Response(
+        200, {}, technical_incident(is_write_permitted=None), None
+    )
+    g.support = Mock(return_value=c)
+    with pytest.raises(PermissionError):
+        g.comment_support_ticket("synthetic-tech", "Mock comment")
+    c.update_incident.assert_not_called()
+
+
+@pytest.mark.parametrize("model", ["Incident", "list[IncidentSummary]"])
+@pytest.mark.parametrize(
+    ("permission_fields", "writable"),
+    [
+        ({"writePermitted": True}, True),
+        ({"writePermitted": False}, False),
+        ({"isWritePermitted": True}, True),
+        ({"isWritePermitted": False, "writePermitted": True}, False),
+        ({"isWritePermitted": True, "writePermitted": False}, False),
+        ({"writePermitted": "true"}, False),
+        ({"writePermitted": 1}, False),
+        ({}, False),
+    ],
+)
+def test_support_permission_wire_alias_survives_sdk_deserialization(model, permission_fields, writable):
+    g = gateway()
+    sdk = oci.cims.IncidentClient(
+        {"region": g.home}, signer=Mock(spec=oci.auth.signers.SecurityTokenSigner)
+    )
+    original_mapping = sdk.base_client.type_mappings["Incident"]
+    g.client = Mock(return_value=sdk)
+    client = g.support()
+    payload = {
+        "key": "synthetic-ticket",
+        "problemType": "TECH",
+        "ticket": {"lifecycleState": "ACTIVE", "resourceList": []},
+        **permission_fields,
+    }
+    raw = json.dumps([payload] if model.startswith("list[") else payload).encode()
+    parsed = client.base_client.deserialize_response_data(raw, model)
+    incident = parsed[0] if isinstance(parsed, list) else parsed
+    result = oci_gateway.support_summary(oci.util.to_dict(incident))
+    assert result["writable"] is writable
+    assert result["service"] == result["category"] == result["region"] == "Unknown"
+    assert oci.cims.models.Incident is original_mapping
+    assert sdk.base_client.complex_type_mappings["Incident"] is original_mapping
+
+
+def test_support_closed_ticket_stays_readonly_with_wire_permission():
+    data = technical_incident(is_write_permitted=None, write_permitted=True)
+    data["ticket"]["lifecycle_state"] = "CLOSED"
+    result = oci_gateway.support_summary(data)
+    assert result["writable"] is False
+    assert result["readonly_reason"] == "This ticket is closed."
+
+
+def test_support_comments_preserve_formatting_without_active_content():
+    data = technical_incident()
+    data["ticket"]["resource_list"][1]["item"]["comments"] = (
+        '<div onclick="attack()"><p>Update <strong>received</strong></p>'
+        '<ul><li>Next step</li></ul><a href="https://example.com/help">Help</a>'
+        '<script>attack()</script><img src="https://example.com/tracker">'
+        '<iframe src="https://example.com"></iframe>'
+        '<a href="javascript:attack()">Unsafe</a>'
+        '<a href="/api/support/ticket">Relative</a>'
+        '<svg onload="attack()"></svg></div>'
+    )
+    comment = oci_gateway.support_summary(data)["comments"][0]
+    html = comment["html"]
+    assert '<p>Update <strong>received</strong></p>' in html
+    assert '<ul><li>Next step</li></ul>' in html
+    assert 'href="https://example.com/help"' in html
+    assert 'rel="noopener noreferrer"' in html
+    for unsafe in ("onclick", "attack()", "<script", "<img", "<iframe", "javascript:",
+                   'href="/api/', "<svg"):
+        assert unsafe not in html
+    assert comment["text"] == data["ticket"]["resource_list"][1]["item"]["comments"]
+
+
+def test_support_comment_plain_text_stays_text():
+    assert oci_gateway.support_comment_html("First line\nSecond & final") == (
+        "First line\nSecond &amp; final"
+    )
+
+
+def test_live_support_user_groups_are_allowlisted():
+    g = gateway()
+    c = Mock()
+    c.validate_user.return_value = oci.response.Response(
+        200,
+        {},
+        {
+            "is_valid_user": True,
+            "private": "not-for-browser",
+            "write_permitted_user_group_infos": [
+                {"user_group_id": "synthetic-group", "user_group_name": "Synthetic group"}
+            ],
+        },
+        None,
+    )
+    g.support = Mock(return_value=c)
+    assert g.support_options() == {
+        "valid": True,
+        "groups": [{"id": "synthetic-group", "name": "Synthetic group"}],
+    }
+    assert c.validate_user.call_args.kwargs["ocid"] == "synthetic-user"
