@@ -3,7 +3,7 @@ set -euo pipefail
 umask 077
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-env_file="${ENV_FILE:-${project_root}/run/.env}"
+env_file="${ENV_FILE:-${RUN_ENV_FILE:-${project_root}/run/.env}}"
 if [[ ! -f "${env_file}" && -f "${project_root}/.env" ]]; then
   env_file="${project_root}/.env"
 fi
@@ -25,6 +25,20 @@ registry_region="${OCI_REGISTRY_REGION:-${container_region}}"
 registry_compartment="${OCI_REGISTRY_COMPARTMENT_ID:-}"
 ocpus=1
 memory_gb=6
+allow_subnet_change=false
+case "${1:-}" in
+  --allow-subnet-change) allow_subnet_change=true; shift ;;
+esac
+[[ "$#" -eq 0 ]] || { echo "Usage: $0 [--allow-subnet-change]" >&2; exit 2; }
+case "${OCI_REDEPLOY:-false}" in
+  [Tt][Rr][Uu][Ee]) redeploy=true ;;
+  [Ff][Aa][Ll][Ss][Ee]) redeploy=false ;;
+  *) echo "OCI_REDEPLOY must be true or false." >&2; exit 2 ;;
+esac
+if [[ "${allow_subnet_change}" == true && "${redeploy}" != true ]]; then
+  echo "--allow-subnet-change requires OCI_REDEPLOY=true." >&2
+  exit 2
+fi
 
 : "${container_region:?Set OCI_CONTAINER_REGION in run/.env}"
 : "${container_compartment:?Set OCI_CONTAINER_COMPARTMENT_OCID in run/.env}"
@@ -34,6 +48,7 @@ memory_gb=6
 : "${OCI_REGISTRY_REPOSITORY:?Set OCI_REGISTRY_REPOSITORY in run/.env}"
 : "${OCI_AVAILABILITY_DOMAIN:?Set OCI_AVAILABILITY_DOMAIN in run/.env}"
 : "${subnet_id:?Set OCI_SUBNET_OCID in run/.env}"
+: "${nsg_id:?Set OCI_CONTAINER_INSTANCE_NSG_OCID in run/.env}"
 : "${OCI_IMAGE_TAG:?Set OCI_IMAGE_TAG in run/.env; deploy the exact image tag built earlier}"
 : "${OCI_LIMITS_ALLOWED_HOSTS:?Set OCI_LIMITS_ALLOWED_HOSTS to the Load Balancer hostname}"
 
@@ -67,11 +82,10 @@ image="${OCI_REGISTRY_HOST}/${namespace}/${OCI_REGISTRY_REPOSITORY}:${OCI_IMAGE_
 echo "Deploying container image ${image}"
 
 # Validate the selected existing network and private image repository before any create/delete.
-oci_cli network subnet get --region "${container_region}" --subnet-id "${subnet_id}" >/dev/null
-if [[ -n "${nsg_id}" ]]; then
-  oci_cli network nsg get --region "${container_region}" --nsg-id "${nsg_id}" >/dev/null
-else
-  echo "OCI_CONTAINER_INSTANCE_NSG_OCID is required; configure the app's NSG." >&2
+subnet_vcn="$(oci_cli network subnet get --region "${container_region}" --subnet-id "${subnet_id}" --query 'data."vcn-id"' --raw-output)"
+nsg_vcn="$(oci_cli network nsg get --region "${container_region}" --nsg-id "${nsg_id}" --query 'data."vcn-id"' --raw-output)"
+if [[ "${subnet_vcn}" != ocid1.vcn.* || "${subnet_vcn}" != "${nsg_vcn}" ]]; then
+  echo "OCI_SUBNET_OCID and OCI_CONTAINER_INSTANCE_NSG_OCID must belong to the same VCN." >&2
   exit 2
 fi
 repositories="$(oci_cli artifacts container repository list \
@@ -89,22 +103,11 @@ images="$(oci_cli artifacts container image list \
 image_count="$(python3 "${project_root}/scripts/oci_cli_json.py" count <<<"${images}")"
 [[ "${image_count}" -gt 0 ]] || { echo "Image tag ${OCI_IMAGE_TAG} was not found in the private repository; build and push it first." >&2; exit 2; }
 
-existing_id=""
-if [[ "${existing_id}" == ocid1.computecontainerworkrequest.* ]]; then
-  existing_id="$(oci_cli container-instances work-request get \
-    --region "${container_region}" \
-    --work-request-id "${existing_id}" --query 'data.resources[0].identifier' --raw-output 2>/dev/null || true)"
-  [[ "${existing_id}" == "None" ]] && existing_id=""
-fi
-if [[ -z "${existing_id}" ]]; then
-  instances="$(oci_cli container-instances container-instance list \
-    --region "${container_region}" --compartment-id "${container_compartment}" \
-    --display-name "${instance_name}" --all)"
-  existing_id="$(python3 "${project_root}/scripts/oci_cli_json.py" instance "${instance_name}" <<<"${instances}")"
-fi
+instances="$(oci_cli container-instances container-instance list \
+  --region "${container_region}" --compartment-id "${container_compartment}" \
+  --display-name "${instance_name}" --all)"
+existing_id="$(python3 "${project_root}/scripts/oci_cli_json.py" instance "${instance_name}" <<<"${instances}")"
 
-redeploy="${OCI_REDEPLOY:-false}"
-redeploy="${redeploy,,}"
 private_ip=""
 if [[ -n "${existing_id}" ]]; then
   if [[ "${redeploy}" != "true" ]]; then
@@ -137,11 +140,19 @@ PY
   vnic_state="$(python3 -c 'import json,sys; d=json.loads(sys.argv[1]).get("data",{}); print((d.get("privateIp") or d.get("private-ip") or d.get("private_ip") or "")+"|"+(d.get("subnetId") or d.get("subnet-id") or d.get("subnet_id") or ""))' "${vnic_details}")"
   private_ip="${vnic_state%%|*}"
   existing_subnet="${vnic_state#*|}"
-  [[ -n "${private_ip}" && "${existing_subnet}" == "${subnet_id}" ]] || {
-    echo "Could not confirm a reusable private IP in the configured subnet; refusing to delete the instance." >&2
+  [[ -n "${private_ip}" && -n "${existing_subnet}" ]] || {
+    echo "Could not confirm the existing VNIC's subnet and private IP." >&2
     exit 1
   }
-  echo "Reusing Container Instance private IP ${private_ip}"
+  if [[ "${existing_subnet}" == "${subnet_id}" ]]; then
+    echo "Reusing Container Instance private IP ${private_ip}"
+  elif [[ "${allow_subnet_change}" == true ]]; then
+    private_ip=""
+    echo "Moving Container Instance to the configured subnet with an OCI-assigned private IP."
+  else
+    echo "The configured subnet differs from the existing subnet. Use --allow-subnet-change to replace the instance and allocate a new private IP." >&2
+    exit 1
+  fi
   oci_cli container-instances container-instance delete \
     --region "${container_region}" --container-instance-id "${existing_id}" --force --wait-for-state SUCCEEDED
 fi
@@ -193,7 +204,10 @@ if [[ "${create_id}" == ocid1.computecontainerworkrequest.* ]]; then
 fi
 [[ -n "${instance_id}" && "${instance_id}" != "None" ]] || { echo "Could not resolve the new Container Instance OCID." >&2; exit 1; }
 echo "Container Instance ID: ${instance_id}"
-if [[ -n "${private_ip}" ]]; then
-  echo "Container Instance private IP: ${private_ip}"
-fi
+vnic_id="$(oci_cli container-instances container-instance get --region "${container_region}" \
+  --container-instance-id "${instance_id}" --query 'data.vnics[0]."vnic-id"' --raw-output)"
+private_ip="$(oci_cli network vnic get --region "${container_region}" --vnic-id "${vnic_id}" \
+  --query 'data."private-ip"' --raw-output)"
+[[ -n "${private_ip}" && "${private_ip}" != "None" ]] || { echo "OCI did not return the new VNIC's private IP." >&2; exit 1; }
+echo "Container Instance private IP: ${private_ip}"
 echo "The Container Instance has no public IP. Configure or verify the separately managed Load Balancer backend on TCP 8000."

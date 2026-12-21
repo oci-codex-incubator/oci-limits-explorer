@@ -2,7 +2,7 @@
 set -euo pipefail
 
 project_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-env_file="${ENV_FILE:-${project_root}/run/.env}"
+env_file="${ENV_FILE:-${RUN_ENV_FILE:-${project_root}/run/.env}}"
 if [[ ! -f "${env_file}" && -f "${project_root}/.env" ]]; then
   env_file="${project_root}/.env"
 fi

@@ -44,7 +44,17 @@ docker login ocir.<region>.oci.oraclecloud.com
 ./run/deploy-oci-container.sh
 ```
 
-Both scripts read the same `run/.env`; use `ENV_FILE=/path/to/trusted-config` only when you need another settings file. The build script creates the private repository if missing, pushes the explicit image tag, and prints its digest. Deployment creates the instance if missing and otherwise leaves it unchanged. To replace the instance with the newly pushed image, explicitly run `OCI_REDEPLOY=true ./run/deploy-oci-container.sh`. It checks the existing instance name, compartment, and private subnet, then attempts to reuse its private IP for the separately managed Load Balancer backend. OCI does not reserve that IP during replacement, so creation can fail if another resource claims it. To roll back, build/push the prior tag and explicitly redeploy it. Check `/health` on port 8000.
+Both scripts read `run/.env`. Use `RUN_ENV_FILE=/path/to/trusted-config` to select another settings file. The legacy `ENV_FILE` override takes precedence. The build script creates the private repository if missing, pushes the explicit image tag, and prints its digest. Deployment verifies the configured subnet, NSG, and private image tag in OCI. It creates the instance if missing and otherwise leaves it in place.
+
+Run `OCI_REDEPLOY=true ./run/deploy-oci-container.sh` to replace the instance using the configured image tag. For a replacement in the same subnet, the script requests the previous private IP. OCI releases that IP during replacement, so creation can fail if another resource claims it.
+
+To move to another subnet, set `OCI_SUBNET_OCID` and `OCI_CONTAINER_INSTANCE_NSG_OCID` in `run/.env` and run:
+
+```bash
+OCI_REDEPLOY=true ./run/deploy-oci-container.sh --allow-subnet-change
+```
+
+The script deletes the existing instance before creating its replacement and prints the OCI-assigned private IP. Update the separately managed Load Balancer backend to the printed IP on port 8000 and verify HTTP `/health`. To roll back, select the prior image tag already in OCIR and explicitly redeploy. For a network rollback, restore the previous subnet and NSG and include `--allow-subnet-change`.
 
 The application uses Resource Principal authentication in the container. The container UI displays its tenancy and omits local profile selection. CIMS incidents require a local API-key user profile and are not included in the Resource Principal request list. The API includes real limit-increase, quota, and support writes; the app has no user authentication, so keep the Load Balancer private and restrict it to authorized operators. TLS-terminated Load Balancer access sets the session cookie Secure. Configure the Load Balancer health check for HTTP `/health` on port 8000 and set `OCI_LIMITS_ALLOWED_HOSTS` to its hostname.
 

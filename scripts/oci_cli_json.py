@@ -61,16 +61,15 @@ def main() -> int:
         else:
             if len(sys.argv) != 3:
                 raise SystemExit("usage: oci_cli_json.py instance NAME")
-            instance = next(
-                (
-                    item
-                    for item in collection_items(response)
-                    if item.get("display-name", item.get("displayName")) == sys.argv[2]
-                    and item.get("lifecycle-state", item.get("lifecycleState")) != "DELETED"
-                ),
-                {},
-            )
-            print(instance.get("id", ""))
+            instances = [
+                item
+                for item in collection_items(response)
+                if item.get("display-name", item.get("displayName")) == sys.argv[2]
+                and item.get("lifecycle-state", item.get("lifecycleState")) != "DELETED"
+            ]
+            if len(instances) > 1:
+                raise ValueError("Multiple non-deleted Container Instances share the configured name.")
+            print(instances[0]["id"] if instances else "")
     except (json.JSONDecodeError, ValueError) as error:
         raise SystemExit(f"Could not read OCI CLI JSON response: {error}") from error
     return 0
